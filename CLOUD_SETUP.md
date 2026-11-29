@@ -1,4 +1,6 @@
-# REASON paper execution — release 0.3
+# REASON paper execution — 1.0 release-candidate notes
+
+This branch has not been deployed. Read `REASON_1.0_STATUS.md`, `docs/PRODUCTION_CHECKLIST.md`, and `docs/ROLLBACK.md` before any owner-authorized deployment.
 
 Project: `reason-512120` • Region: `us-central1` • Owner: `tripodi@directlinemedical.app`
 
@@ -43,7 +45,7 @@ Do not use buying power as the budget. Validation counts retained long holdings,
 
 ## Current boundaries
 
-- IEX is one exchange rather than the consolidated market. REST snapshots are polled; streaming data, completed-bar indicators, RSI/VWAP, news/social sources, benchmark curves and push notifications remain future work.
+- IEX is one exchange rather than the consolidated market. Deterministic completed-bar calculations now exist, but their scheduled cloud refresher has not been deployed or integration-tested. Streaming, licensed social data, durable benchmark curves and push delivery remain future work.
 - Executable cards are regular-session only. Orders may remain unfilled; target weights are instructions, not guaranteed fills.
 - New/increased positions get bracket exits. Imported holdings remain inherited unless a later card changes them. Release 0.3 never invents exits for imported holdings.
 - Partial/final fills are reconciled from recent broker orders. Advanced cancel/replace and consolidated exit migration for retained imported quantities remain limited and need forward paper testing.

@@ -2,11 +2,15 @@ name: CI
 on:
   push:
   pull_request:
+concurrency:
+  group: reason-ci-${{ github.ref }}
+  cancel-in-progress: true
 permissions:
   contents: read
 jobs:
   tests:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -16,6 +20,8 @@ jobs:
         with:
           node-version: '22'
       - run: pip install -r requirements-dev.txt -r requirements-cloud.txt
+      - run: pip check
+      - run: python -m compileall -q reason tests
       - run: python -m pytest -q
       - run: python tests/smoke_http.py
       - run: |
@@ -23,5 +29,14 @@ jobs:
           node --check web/sw.js
           node --input-type=module --check < cloud-web/cloud.js
           node --check cloud-web/sw.js
-          bash -n deploy/cloud-foundation.sh deploy/connect-paper.sh
+          bash -n deploy/*.sh
       - run: docker build -t reason-cloud:test .
+      - run: |
+          docker run -d --rm --name reason-ci -p 8080:8080 \
+            -e GOOGLE_CLOUD_PROJECT=test \
+            -e REASON_OWNER_EMAIL=owner@example.com \
+            -e FIREBASE_WEB_API_KEY=public-test \
+            -e FIREBASE_WEB_APP_ID=public-test reason-cloud:test
+          for attempt in {1..20}; do curl --fail --silent http://127.0.0.1:8080/healthz && exit 0; sleep 1; done
+          docker logs reason-ci
+          exit 1

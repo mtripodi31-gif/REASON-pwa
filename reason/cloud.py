@@ -16,6 +16,8 @@ from fastapi.responses import FileResponse, JSONResponse
 from pydantic import Field, StrictInt, ValidationError
 from .engine import Decision, StrictModel, parse
 from .paper import AlpacaPaper, WorkerSettings, PRIMARY, BENCHMARKS, market_evidence, PaperError
+from .incidents import evaluate_health
+from .risk import analyze_targets
 
 ROOT=Path(__file__).resolve().parent.parent
 log=logging.getLogger('reason.cloud')
@@ -180,7 +182,7 @@ def create_app(settings=None,store=None,verify=None,broker=None,market=None):
     async def bad(request,exc):return JSONResponse({'detail':str(exc)},422)
     @app.get('/health')
     @app.get('/healthz')
-    def health():return {'status':'ok','release':'paper-execution-0.3','paper_only':True}
+    def health():return {'status':'ok','release':'reason-1.0-rc','paper_only':True}
     @app.get('/api/config')
     def config():return {'firebase':{'apiKey':cfg.api_key,'appId':cfg.app_id,'projectId':cfg.project,'authDomain':cfg.project+'.firebaseapp.com'},'paper_only':True}
     @app.get('/api/me')
@@ -193,10 +195,13 @@ def create_app(settings=None,store=None,verify=None,broker=None,market=None):
             except ValueError:pass
         cards=store.recent('cards')+store.recent('drafts')
         cards=sorted(cards,key=lambda item:item['at'],reverse=True)[:20]
+        snapshot=store.get('system','paper_snapshot');control_state=store.get('system','control');errors=store.recent('errors')
+        health=evaluate_health(worker=worker,snapshot=snapshot,control=control_state,errors=errors,
+            credentials_configured=broker.configured,market_open=bool((worker or {}).get('market_open')))
         return dict(mode='paper',paper_only=True,execution_enabled=running and bool(worker.get('execution_enabled')),
             worker_running=running,worker=worker,control=store.get('system','control'),active_card=store.get('system','active_card'),
-            credentials_configured=broker.configured,snapshot=store.get('system','paper_snapshot'),cards=cards,
-            events=store.recent('events'),fills=store.recent('fills'),errors=store.recent('errors'))
+            credentials_configured=broker.configured,snapshot=snapshot,cards=cards,
+            events=store.recent('events'),fills=store.recent('fills'),errors=errors,operational_health=health)
     def refreshed():
         if not broker.configured:raise HTTPException(409,'Paper credentials are not configured. No broker request was made.')
         try:snap=broker.snapshot()
@@ -221,9 +226,11 @@ def create_app(settings=None,store=None,verify=None,broker=None,market=None):
         covered={e['symbol'] for e in evidence}
         absent=sorted(set(symbols)-covered)
         if absent:missing.append('Missing IEX snapshots: '+', '.join(absent))
+        intelligence=store.get('system','intelligence_snapshot')
+        if not intelligence:missing.append('Deterministic historical-bar intelligence snapshot unavailable')
         data=dict(packet_id=pid,revision=snap['revision'],at=timestamp(),mode='paper',account_id=snap['account']['id'],
             account=snap['account'],positions=snap['positions'],pending_orders=snap['orders'],prompt=PROMPT,schema=Draft.model_json_schema(),
-            evidence=evidence,missing=missing+['IEX is a single-exchange feed; volume and VWAP are not consolidated','No news/social/blog search in the app','No benchmark performance history yet'])
+            evidence=evidence,market_intelligence=intelligence,missing=missing+['IEX is a single-exchange feed; volume and VWAP are not consolidated','No news/social/blog search in the app','No benchmark performance history yet'])
         store.put('packets',pid,data);return data
     @app.post('/api/cards')
     async def draft(request:Request,claims=Depends(owner)):
@@ -234,32 +241,56 @@ def create_app(settings=None,store=None,verify=None,broker=None,market=None):
         pkt=store.get('packets',card['packet_id'])
         if not pkt or pkt['revision']!=card['revision']:raise HTTPException(409,'Unknown or mismatched packet')
         if (datetime.now(timezone.utc)-parse(pkt['at'])).total_seconds()>900:raise HTTPException(409,'Packet expired; copy a fresh packet')
+        current_snap=refreshed()
+        if current_snap.get('changing_during_read') or current_snap['revision']!=card['revision']:
+            raise HTTPException(409,'Broker account changed after packet generation; copy a fresh packet')
         generated=parse(card['generated_at']);deadline=parse(card['activate_before']);expiry=parse(card['expires_at']);current=datetime.now(timezone.utc)
         if not generated<=current<deadline<=expiry:raise HTTPException(422,'Invalid, future-dated or expired card timestamps')
         if len({d['symbol'] for d in card['decisions']})!=len(card['decisions']):raise HTTPException(422,'One decision per symbol required')
         if 'extended' in card['sessions'] and card['decisions']:raise HTTPException(422,'Paper execution 0.3 supports regular-session Trade Cards only')
-        known={e['id'] for e in pkt.get('evidence',[])}
+        evidence_by_id={e['id']:e for e in pkt.get('evidence',[])};known=set(evidence_by_id)
         positions={p['symbol']:float(p['qty']) for p in pkt['positions']}
-        equity=float(pkt['account']['equity']);mentioned={d['symbol'] for d in card['decisions']}
+        equity=float(pkt['account']['equity'])
+        if equity<=0:raise HTTPException(409,'Paper account equity must be positive')
+        mentioned={d['symbol'] for d in card['decisions']}
         retained=sum(max(0,float(p['market_value'])) for p in pkt['positions'] if p['symbol'] not in mentioned)/equity
-        reserved=sum(max(0,(float(o.get('qty') or 0)-float(o.get('filled_qty') or 0))*float(o.get('limit_price') or 0)) for o in pkt['pending_orders'] if o.get('side')=='buy')/equity
+        pending_buys=[o for o in pkt['pending_orders'] if o.get('side')=='buy']
+        if any(o.get('limit_price') is None for o in pending_buys):raise HTTPException(409,'Pending market buy prevents conservative cash reservation')
+        reserved=sum(max(0,(float(o.get('qty') or 0)-float(o.get('filled_qty') or 0))*float(o.get('limit_price') or 0)) for o in pending_buys)/equity
         if retained+reserved+sum(float(d['target_weight']) for d in card['decisions'])>1.000001:
             raise HTTPException(422,'Targets plus unmentioned long holdings exceed 100% of equity; margin is disabled')
         for decision in card['decisions']:
             if any(eid not in known for eid in decision['evidence_ids']):raise HTTPException(422,f"{decision['symbol']}: unknown evidence ID")
+            cited=[evidence_by_id[eid] for eid in decision['evidence_ids']]
+            if not any(e.get('symbol')==decision['symbol'] for e in cited):raise HTTPException(422,f"{decision['symbol']}: evidence is not bound to this symbol")
+            for item in cited:
+                observed=item.get('observed_at')
+                if not observed:raise HTTPException(422,f"{decision['symbol']}: cited evidence has no observation time")
+                if observed and (current-parse(observed)).total_seconds()>900:raise HTTPException(422,f"{decision['symbol']}: cited evidence is stale")
+                if observed and (parse(observed)-current).total_seconds()>30:raise HTTPException(422,f"{decision['symbol']}: cited evidence is future-dated")
             if decision['target_weight']>0 and decision['exits'] is None:raise HTTPException(422,f"{decision['symbol']}: positive target requires broker-resident stop and take exits")
+            if decision['target_weight']>0 and decision['entry']['kind']=='immediate':
+                own=next((e for e in cited if e.get('symbol')==decision['symbol']),None)
+                reference=(own or {}).get('latest_trade',{}).get('p') or (own or {}).get('latest_quote',{}).get('ap')
+                if reference is None or not float(decision['exits']['stop'])<float(reference)<float(decision['exits']['take']):
+                    raise HTTPException(422,f"{decision['symbol']}: current evidence price must be between stop and take")
             if positions.get(decision['symbol'],0)<0 and decision['target_weight']>0:
                 raise HTTPException(422,f"{decision['symbol']}: close the inherited short to zero before opening a long")
         digest=hashlib.sha256(json.dumps(card,sort_keys=True).encode()).hexdigest()
         status='active' if card['decisions'] else 'active_no_change'
-        record=dict(at=timestamp(),status=status,digest=digest,card=card,revision=card['revision'])
+        targets={p['symbol']:max(0,float(p['market_value']))/equity for p in pkt['positions'] if p['symbol'] not in mentioned}
+        targets.update({d['symbol']:d['target_weight'] for d in card['decisions']})
+        risk=analyze_targets(targets,equity=equity)
+        if risk['blocks']:raise HTTPException(422,{'message':'Risk validation blocked card','violations':risk['blocks']})
+        record=dict(at=timestamp(),status=status,digest=digest,card=card,revision=card['revision'],risk=risk)
         if not store.create('cards',card['card_id'],record):
             existing=store.get('cards',card['card_id'])
             if existing['digest']!=digest:raise HTTPException(409,'Card ID already used for different content')
             return {'status':'duplicate'}
         store.put('system','active_card',record)
-        control=store.get('system','control') or {'generation':0}
-        control.update(entries_paused=False,close_all=False,pause_reason='',generation=int(control.get('generation',0))+1,at=timestamp())
+        control=store.get('system','control') or {'generation':0,'entries_paused':False,'close_all':False,'pause_reason':''}
+        # Card activation never clears an owner, uncertainty, liquidation or risk pause.
+        control.update(generation=int(control.get('generation',0))+1,at=timestamp())
         store.put('system','control',control)
         return {'status':status,'paper_only':True}
     @app.post('/api/ai')
@@ -267,6 +298,9 @@ def create_app(settings=None,store=None,verify=None,broker=None,market=None):
     @app.post('/api/control/{action}')
     def control(action:str,claims=Depends(owner)):
         if action not in ('pause','resume','close-all'):raise HTTPException(404,'Unknown control')
+        if action=='resume':
+            unresolved=[item for item in store.recent('order_intents',100) if item.get('status') in ('unknown','submitting')]
+            if unresolved:raise HTTPException(409,'Cannot resume while a broker order result is unresolved')
         current=store.get('system','control') or {'generation':0}
         current.update(entries_paused=action!='resume',close_all=action=='close-all',
             pause_reason='Owner command' if action!='resume' else '',generation=int(current.get('generation',0))+1,at=timestamp())

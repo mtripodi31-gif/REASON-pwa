@@ -42,7 +42,7 @@ def test_public_shell_and_only_public_config(setup):
     assert cfg['firebase']['projectId']=='reason-512120'
     assert 'secret' not in str(cfg).lower()
     assert c.get('/health').json()['paper_only'] is True
-    assert c.get('/healthz').json()['release']=='paper-execution-0.3'
+    assert c.get('/healthz').json()['release']=='reason-1.0-rc'
 
 def test_owner_google_only(setup):
     c,_,_=setup
@@ -101,9 +101,37 @@ def test_no_ai_and_owner_controls_are_durable(setup):
     assert c.post('/api/control/resume',json={},headers=AUTH).json()['status']=='resume'
     assert c.get('/api/status',headers=AUTH).json()['control']['entries_paused'] is False
 
+
+def test_card_activation_preserves_owner_pause(setup):
+    c,s,_=setup
+    assert c.post('/api/control/pause',json={},headers=AUTH).status_code==200
+    card=make_card(c)
+    assert c.post('/api/cards',json=card,headers=AUTH).status_code==200
+    assert s.get('system','control')['entries_paused'] is True
+
+
+def test_resume_blocked_while_order_result_unresolved(setup):
+    c,s,_=setup
+    s.put('order_intents','reason-one',{'at':datetime.now(timezone.utc).isoformat(),'status':'unknown'})
+    assert c.post('/api/control/resume',json={},headers=AUTH).status_code==409
+
+
+def test_activation_rejects_account_change_after_packet(setup):
+    c,_,b=setup;card=make_card(c);original=b.snapshot
+    def changed():return dict(original(),revision='b'*64)
+    b.snapshot=changed
+    assert c.post('/api/cards',json=card,headers=AUTH).status_code==409
+
 def test_reject_unknown_packet_live_and_malformed_time(setup):
     c,_,_=setup
     card=make_card(c);card['mode']='live'
+    assert c.post('/api/cards',json=card,headers=AUTH).status_code==422
+
+
+def test_semantically_invalid_entry_is_rejected_before_activation(setup):
+    c,_,_=setup;card=make_card(c)
+    card['decisions']=[dict(symbol='SPY',target_weight=.1,entry={'kind':'above'},exits={'stop':90,'take':110},
+        evidence_ids=['missing'],advantage='x',contrary='x',invalidation='x',horizon='one day')]
     assert c.post('/api/cards',json=card,headers=AUTH).status_code==422
     card=make_card(c);card['packet_id']='b'*32
     assert c.post('/api/cards',json=card,headers=AUTH).status_code==409

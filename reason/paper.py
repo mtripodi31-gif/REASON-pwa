@@ -125,12 +125,40 @@ class AlpacaPaper:
         return self._request(self.TRADING, "GET", "/v2/orders?status=all&limit=100&nested=true&direction=desc")
 
     def snapshots(self, symbols):
-        symbols = sorted(set(symbols))[:30]
+        symbols = list(dict.fromkeys(symbols))[:30]
         if not symbols:
             return {}
         query = urllib.parse.urlencode({"symbols": ",".join(symbols), "feed": self.settings.feed})
         result = self._request(self.DATA, "GET", "/v2/stocks/snapshots?" + query)
         return result.get("snapshots", result)
+
+    def bars(self, symbols, *, timeframe="5Min", start, end, limit=1000, adjustment="all", max_pages=10):
+        """Fetch bounded historical OHLCV with explicit feed/adjustment provenance."""
+        symbols = list(dict.fromkeys(symbols))[:30]
+        if not symbols:
+            return {"bars": {}, "feed": self.settings.feed, "adjustment": adjustment}
+        collected = {symbol: [] for symbol in symbols}
+        token = None
+        for _ in range(max_pages):
+            params = {"symbols": ",".join(symbols), "timeframe": timeframe, "start": start, "end": end,
+                      "limit": str(min(int(limit), 10000)), "adjustment": adjustment, "feed": self.settings.feed,
+                      "sort": "asc"}
+            if token:
+                params["page_token"] = token
+            result = self._request(self.DATA, "GET", "/v2/stocks/bars?" + urllib.parse.urlencode(params))
+            for symbol, values in (result.get("bars") or {}).items():
+                collected.setdefault(symbol, []).extend(values or [])
+            token = result.get("next_page_token")
+            if not token:
+                break
+        if token:
+            raise PaperError("Historical bar pagination exceeded configured bound")
+        return {"bars": collected, "feed": self.settings.feed, "adjustment": adjustment,
+                "provider": "alpaca", "consolidated": False, "timeframe": timeframe}
+
+    def calendar(self, start, end):
+        query = urllib.parse.urlencode({"start": start, "end": end})
+        return self._request(self.TRADING, "GET", "/v2/calendar?" + query)
 
     def by_client_id(self, client_id):
         query = urllib.parse.urlencode({"client_order_id": client_id})
@@ -168,27 +196,53 @@ class AlpacaPaper:
 def market_evidence(broker: AlpacaPaper, symbols):
     snapshots = broker.snapshots(symbols)
     evidence = []
+    retrieved = stamp()
     for symbol in sorted(snapshots):
         item = snapshots[symbol] or {}
         trade, quote = item.get("latestTrade") or {}, item.get("latestQuote") or {}
         minute, daily, previous = item.get("minuteBar") or {}, item.get("dailyBar") or {}, item.get("prevDailyBar") or {}
-        observed = trade.get("t") or quote.get("t") or minute.get("t")
-        seed = json.dumps([symbol, observed, trade.get("p"), quote.get("bp"), quote.get("ap")], separators=(",", ":"))
-        eid = "alpaca:" + broker.settings.feed + ":" + symbol + ":" + hashlib.sha256(seed.encode()).hexdigest()[:16]
-        evidence.append({
-            "id": eid, "kind": "alpaca_stock_snapshot", "feed": broker.settings.feed,
+        times = [value for value in (trade.get("t"), quote.get("t"), minute.get("t")) if value]
+        observed = max(times) if times else None
+        record = {
+            "kind": "alpaca_stock_snapshot", "provider": "alpaca", "feed": broker.settings.feed,
+            "consolidated": False, "retrieved_at": retrieved,
             "symbol": symbol, "observed_at": observed, "latest_trade": trade,
             "latest_quote": quote, "minute_bar": minute, "daily_bar": daily,
             "previous_daily_bar": previous,
-        })
+            "limitations": [f"{broker.settings.feed.upper()} feed is not consolidated US market data"],
+        }
+        seed = json.dumps(record, sort_keys=True, separators=(",", ":"), allow_nan=False)
+        record["id"] = "alpaca:" + broker.settings.feed + ":" + symbol + ":" + hashlib.sha256(seed.encode()).hexdigest()[:16]
+        evidence.append(record)
     return evidence
 
 
-def latest_price(item):
-    for section, key in (("latest_trade", "p"), ("latest_quote", "ap"), ("minute_bar", "c"), ("daily_bar", "c")):
-        value = item.get(section, {}).get(key)
-        if value is not None and float(value) > 0:
-            return float(value)
+def latest_price(item, max_age_seconds=None, now=None):
+    """Return a current executable reference, rejecting stale/crossed quotes."""
+    now = now or datetime.now(timezone.utc)
+    quote = item.get("latest_quote", {})
+    bid, ask = quote.get("bp"), quote.get("ap")
+    if bid is not None and ask is not None:
+        bid, ask = float(bid), float(ask)
+        if bid <= 0 or ask <= 0 or ask < bid:
+            raise PaperError(f"Invalid or crossed quote for {item.get('symbol', 'symbol')}")
+    candidates = (("latest_trade", "p"), ("latest_quote", "ap"), ("minute_bar", "c"))
+    for section, key in candidates:
+        source = item.get(section, {})
+        value, observed = source.get(key), source.get("t")
+        if value is None or float(value) <= 0:
+            continue
+        if max_age_seconds is not None:
+            if not observed:
+                continue
+            try:
+                seen = datetime.fromisoformat(str(observed).replace("Z", "+00:00"))
+                age = (now - seen.astimezone(timezone.utc)).total_seconds() if seen.tzinfo is not None else max_age_seconds + 1
+                if seen.tzinfo is None or age > max_age_seconds or age < -30:
+                    continue
+            except ValueError:
+                continue
+        return float(value)
     raise PaperError(f"No usable price for {item.get('symbol', 'symbol')}")
 
 
@@ -225,13 +279,15 @@ class ExecutionWorker:
         if not hasattr(self.broker,"recent_orders"):return
         def walk(order,owned=False):
             cid=str(order.get("client_order_id") or "");owned=owned or cid.startswith("reason-")
-            if owned and order.get("status")=="filled":
-                fill_id=str(order.get("id") or cid)
+            if owned and order.get("status") in ("partially_filled","filled") and float(order.get("filled_qty") or 0)>0:
+                fill_id=hashlib.sha256(f"{order.get('id') or cid}|{order.get('filled_qty')}|{order.get('filled_avg_price')}".encode()).hexdigest()[:32]
                 record={"id":fill_id,"at":order.get("filled_at") or stamp(),"symbol":order.get("symbol"),
                     "side":order.get("side"),"qty":order.get("filled_qty") or order.get("qty"),
-                    "price":order.get("filled_avg_price"),"client_order_id":cid,"broker_order_id":order.get("id")}
+                    "price":order.get("filled_avg_price"),"client_order_id":cid,"broker_order_id":order.get("id"),
+                    "partial":order.get("status")=="partially_filled","broker_status":order.get("status")}
                 if self.store.create("fills",fill_id,record):
-                    self.event("fill",f"{str(record['side']).upper()} {record['qty']} {record['symbol']} filled",broker_order_id=record['broker_order_id'])
+                    label="partially filled" if record["partial"] else "filled"
+                    self.event("partial_fill" if record["partial"] else "fill",f"{str(record['side']).upper()} {record['qty']} {record['symbol']} {label}",broker_order_id=record['broker_order_id'])
             for leg in order.get("legs") or []:walk(leg,owned)
         for order in self.broker.recent_orders() or []:walk(order)
 
@@ -289,15 +345,14 @@ class ExecutionWorker:
         evidence = market_evidence(self.broker, [p["symbol"] for p in positions])
         by_symbol = {e["symbol"]: e for e in evidence}
         for position in positions:
-            symbol, qty = position["symbol"], int(float(position["qty"]))
+            symbol, qty = position["symbol"], float(position["qty"])
             if qty == 0:
                 continue
             item = by_symbol.get(symbol)
             if not item:
                 self._record_error(f"Close all waiting: no price for {symbol}")
                 continue
-            snap = item["latest_quote"]
-            ref = float((snap.get("bp") if qty > 0 else snap.get("ap")) or latest_price(item))
+            ref = latest_price(item, 120)
             side = "sell" if qty > 0 else "buy"
             limit = ref * (0.995 if side == "sell" else 1.005)
             cid = client_order_id("close-all-" + str(control.get("generation", 0)), symbol, side, "close")
@@ -316,14 +371,22 @@ class ExecutionWorker:
         control = self.store.get("system", "control") or {"entries_paused": True, "close_all": False, "generation": 0}
         try:
             account, positions, orders = self.broker.snapshot()
+            self.store.put("system", "paper_snapshot", {
+                "at": stamp(), "account": account, "positions": positions, "orders": orders,
+                "revision": "", "changing_during_read": False, "pre_submission": True})
             self._reconcile_fills()
             if account.get("id") != self.broker.settings.account_id:
                 raise PaperError("Bound paper account changed")
             if control.get("close_all"):
+                if not positions and not any(str(o.get("client_order_id") or "").startswith("reason-") for o in orders):
+                    control.update(close_all=False, entries_paused=True, liquidation_state="complete", at=stamp())
+                    self.store.put("system", "control", control)
+                    self.event("control", "Close-all verified flat")
+                    return {"status": "close-all-complete"}
                 self._close_all(account, positions, orders, control)
-                control.update(close_all=False, entries_paused=True, at=stamp())
+                control.update(close_all=True, entries_paused=True, liquidation_state="verifying-flat", at=stamp())
                 self.store.put("system", "control", control)
-                return {"status": "close-all"}
+                return {"status": "close-all-pending"}
             active = self.store.get("system", "active_card")
             if not active:
                 return {"status": "idle"}
@@ -341,6 +404,15 @@ class ExecutionWorker:
             evidence = market_evidence(self.broker, [d["symbol"] for d in card["decisions"]])
             prices = {e["symbol"]: e for e in evidence}
             equity = float(account["equity"])
+            available_cash = float(account.get("cash") or 0)
+            for pending in orders:
+                if pending.get("side") == "buy" and pending.get("status") not in FINAL_ORDER_STATES:
+                    remaining = max(0, float(pending.get("qty") or 0) - float(pending.get("filled_qty") or 0))
+                    limit_price = pending.get("limit_price")
+                    if limit_price is None:
+                        available_cash = 0
+                        break
+                    available_cash -= remaining * float(limit_price)
             open_reason = {o.get("symbol") for o in orders if str(o.get("client_order_id") or "").startswith("reason-")}
             results = []
             for decision in card["decisions"]:
@@ -349,7 +421,11 @@ class ExecutionWorker:
                 if not item:
                     results.append({"symbol": symbol, "status": "blocked", "reason": "missing price"})
                     continue
-                ref = latest_price(item)
+                try:
+                    ref = latest_price(item, 120)
+                except PaperError as exc:
+                    results.append({"symbol": symbol, "status": "blocked", "reason": str(exc)})
+                    continue
                 current_qty = position_map.get(symbol, 0)
                 target_qty = math.floor(equity * float(decision["target_weight"]) / ref)
                 if current_qty < 0 and target_qty > 0:
@@ -363,7 +439,7 @@ class ExecutionWorker:
                 if control.get("entries_paused") and not risk_reducing:
                     results.append({"symbol": symbol, "status": "paused"})
                     continue
-                if not market_open and not risk_reducing:
+                if not market_open:
                     results.append({"symbol": symbol, "status": "waiting-for-regular-market"})
                     continue
                 entry = decision["entry"]
@@ -390,10 +466,16 @@ class ExecutionWorker:
                            "client_order_id": cid,
                            "position_intent": ("buy_to_close" if current_qty < 0 else "buy_to_open") if side == "buy" else "sell_to_close"}
                 if not risk_reducing and side == "buy":
+                    required = abs(delta) * limit
+                    if required > max(0, available_cash) + 1e-8:
+                        results.append({"symbol": symbol, "status": "blocked", "reason": "insufficient unreserved broker cash"})
+                        continue
                     exits = decision.get("exits")
                     payload.update(order_class="bracket", take_profit={"limit_price": _price(float(exits["take"]))},
                                    stop_loss={"stop_price": _price(float(exits["stop"]))})
                 order = self._submit(payload, card["card_id"], role)
+                if order and side == "buy":
+                    available_cash -= abs(delta) * limit
                 results.append({"symbol": symbol, "status": "submitted" if order else "failed", "client_order_id": cid})
             active.update(status="active", last_evaluated_at=stamp(), results=results)
             self.store.put("system", "active_card", active)
