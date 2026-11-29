@@ -2,6 +2,12 @@
 
 Private trading desk for REASON. Owner: `tripodi@directlinemedical.app`. Dedicated Google project: `reason-512120`.
 
+## REASON 1.0 release-candidate branch
+
+This repository now includes deterministic completed-bar intelligence, independent risk and performance math, server-derived operational incidents, stricter Trade Card/account freshness checks, partial-fill observations and a disabled-by-default owner-triggered AI gateway foundation. See [REASON_1.0_STATUS.md](REASON_1.0_STATUS.md) for the honest readiness verdict.
+
+**Do not deploy this branch as unattended paper execution yet.** Local tests do not prove Firestore concurrency, Alpaca bracket behavior or deployed recovery. No live-money support exists.
+
 ## Operations visibility 0.4
 
 The owner dashboard now polls authenticated status every 30 seconds while visible, refreshes when reopened, and offers a Check now action. An in-app operational alert panel distinguishes a stale/stopped worker, missing credentials, stale broker snapshot, entry pause, close-all pending, and uncertain broker orders. It shows status age and explicitly marks that push/email delivery is not present. Alerts are derived from the existing authorized status API; this phase does not change order execution, AI billing, or the broker account. No automatic orders or AI calls are triggered by polling.
