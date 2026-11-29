@@ -13,6 +13,8 @@ Deterministic boundaries:
 - `reason/cloud.py`: authentication, packets, card validation and controls.
 - `reason/paper.py`: paper broker adapter and execution worker.
 
+Paper broker writes are guarded by a renewable Firestore lease generation immediately before each external mutation. Entry notional is reserved transactionally until the order appears in the broker snapshot. Replacement cards must cancel obsolete unfilled entries first; partial fills stop replacement for explicit reconciliation rather than canceling protection.
+
 AI output never talks to the worker or broker. Any future provider result must pass the same strict Trade Card validator as manual paste. The phone is observational/control UI only; closing it must not affect server operation.
 
 Current data path is REST polling. Streaming is deferred until recovery semantics are proven. Cached intelligence is read from `system/intelligence_snapshot`; unavailable data is reported, never fabricated.
