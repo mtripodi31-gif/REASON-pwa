@@ -25,6 +25,7 @@ log = logging.getLogger("reason.paper")
 PRIMARY = ("TQQQ", "SQQQ", "UPRO", "SPXU", "UDOW", "SDOW")
 BENCHMARKS = ("SPY", "DIA", "QQQ")
 FINAL_ORDER_STATES = {"filled", "canceled", "expired", "rejected", "replaced", "done_for_day"}
+PROTOCOL_VERSION = "reason.paper-protocol.v1"
 
 
 def stamp() -> str:
@@ -71,6 +72,10 @@ class PaperError(Exception):
 
 
 class SubmissionUnknown(PaperError):
+    pass
+
+
+class LeaseLost(PaperError):
     pass
 
 
@@ -257,6 +262,12 @@ class ExecutionWorker:
     def __init__(self, store, broker: AlpacaPaper, owner=None):
         self.store, self.broker = store, broker
         self.owner = owner or uuid.uuid4().hex
+        self.lease_generation = None
+
+    def _fence(self):
+        if hasattr(self.store,"renew_lease"):
+            if self.lease_generation is None or not self.store.renew_lease(self.owner,self.lease_generation,45):
+                raise LeaseLost("Worker lease generation was lost before broker write")
 
     def event(self, kind, message, **details):
         eid = uuid.uuid4().hex
@@ -270,9 +281,12 @@ class ExecutionWorker:
                   "order_uncertain": uncertain, **details}
         self.store.put("errors", eid, record)
         if uncertain:
-            control = self.store.get("system", "control") or {}
-            control.update(entries_paused=True, pause_reason="Order submission uncertain", at=stamp())
-            self.store.put("system", "control", control)
+            if hasattr(self.store,"pause_entries"):
+                self.store.pause_entries("Order submission uncertain")
+            else:
+                control = self.store.get("system", "control") or {}
+                control.update(entries_paused=True, pause_reason="Order submission uncertain", at=stamp())
+                self.store.put("system", "control", control)
         return record
 
     def _reconcile_fills(self):
@@ -289,7 +303,19 @@ class ExecutionWorker:
                     label="partially filled" if record["partial"] else "filled"
                     self.event("partial_fill" if record["partial"] else "fill",f"{str(record['side']).upper()} {record['qty']} {record['symbol']} {label}",broker_order_id=record['broker_order_id'])
             for leg in order.get("legs") or []:walk(leg,owned)
-        for order in self.broker.recent_orders() or []:walk(order)
+        for order in self.broker.recent_orders() or []:
+            walk(order)
+            if order.get("status") in FINAL_ORDER_STATES and hasattr(self.store,"release_cash_reservation"):
+                self.store.release_cash_reservation(str(order.get("client_order_id") or ""))
+
+    def _order_role(self,order):
+        cid=str(order.get("client_order_id") or "")
+        intent=self.store.get("order_intents",cid) if cid else None
+        if intent and intent.get("role"):return intent["role"]
+        if order.get("order_class")=="oco" or order.get("type") in ("stop","stop_limit","trailing_stop"):
+            return "protective"
+        # Compatibility for entry parents created before role persistence.
+        return "entry" if cid.startswith("reason-") else "external"
 
     def _cancel_reason_orders(self, orders, symbol=None, entries_only=False):
         for order in orders:
@@ -298,19 +324,20 @@ class ExecutionWorker:
                 continue
             if symbol and order.get("symbol") != symbol:
                 continue
-            if entries_only and order.get("order_class") == "oco":
+            if entries_only and self._order_role(order)!="entry":
                 continue
+            self._fence()
             self.broker.cancel(order["id"])
             self.event("cancel", f"Canceled REASON order for {order.get('symbol')}", order_id=order["id"])
 
-    def _submit(self, payload, card_id, role):
+    def _submit(self, payload, card_id, role, reserve_amount=0.0, available_cash=0.0):
         intent_id = payload["client_order_id"]
         intent = {"at": stamp(), "status": "submitting", "card_id": card_id, "role": role,
                   "symbol": payload["symbol"], "side": payload["side"], "qty": payload["qty"],
-                  "client_order_id": intent_id}
-        created=self.store.create("order_intents", intent_id, intent)
-        if not created:
-            previous=self.store.get("order_intents",intent_id) or {}
+                  "client_order_id": intent_id,"lease_generation":self.lease_generation,
+                  "reserved_notional":float(reserve_amount)}
+        previous=self.store.get("order_intents",intent_id) or {}
+        if previous:
             if previous.get("status")=="acknowledged":
                 return {"id":previous.get("broker_order_id"),"status":previous.get("broker_status"),"client_order_id":intent_id}
             # A persisted uncertain/submitting intent is reconciled, never blindly
@@ -321,7 +348,22 @@ class ExecutionWorker:
                 self.store.put("order_intents",intent_id,previous)
                 return existing
             if previous.get("status") in ("unknown","submitting"):
+                if previous.get("status")=="submitting" and previous.get("lease_generation")!=self.lease_generation:
+                    previous.update(status="unknown",error="Prior worker lost its lease before broker acknowledgement",updated_at=stamp())
+                    self.store.put("order_intents",intent_id,previous)
+                    self._record_error(previous["error"],uncertain=True,client_order_id=intent_id,card_id=card_id)
                 return None
+        self._fence()
+        if reserve_amount and hasattr(self.store,"reserve_cash"):
+            if not self.store.reserve_cash(self.owner,self.lease_generation,intent_id,reserve_amount,available_cash):
+                self._record_error(f"Cash reservation failed for {intent_id}",client_order_id=intent_id,card_id=card_id)
+                return None
+        created=self.store.create("order_intents", intent_id, intent)
+        if not created:
+            return None
+        # The reservation transaction and intent write can take time. Fence again
+        # at the last possible point before the external side effect.
+        self._fence()
         try:
             order = self.broker.submit(payload)
         except SubmissionUnknown as exc:
@@ -333,6 +375,7 @@ class ExecutionWorker:
             intent.update(status="rejected", error=str(exc), updated_at=stamp())
             self.store.put("order_intents", intent_id, intent)
             self._record_error(str(exc), client_order_id=intent_id, card_id=card_id)
+            if hasattr(self.store,"release_cash_reservation"):self.store.release_cash_reservation(intent_id)
             return None
         intent.update(status="acknowledged", broker_order_id=order.get("id"), broker_status=order.get("status"), updated_at=stamp())
         self.store.put("order_intents", intent_id, intent)
@@ -363,14 +406,25 @@ class ExecutionWorker:
         self.event("control", "Close-all reconciliation submitted")
 
     def tick(self):
-        if hasattr(self.store, "claim_lease") and not self.store.claim_lease(self.owner, 45):
-            return {"status": "standby"}
+        if hasattr(self.store, "claim_lease"):
+            lease=self.store.claim_lease(self.owner,45)
+            if not lease:return {"status":"standby"}
+            self.lease_generation=int(lease.get("generation",0)) if isinstance(lease,dict) else 0
         heartbeat = {"at": stamp(), "owner": self.owner, "status": "running",
-                     "execution_enabled": self.broker.settings.execution_enabled}
+                     "execution_enabled": self.broker.settings.execution_enabled,
+                     "lease_generation":self.lease_generation,"protocol_version":PROTOCOL_VERSION,
+                     "build_sha":os.environ.get("REASON_BUILD_SHA","unknown")}
         self.store.put("system", "worker", heartbeat)
         control = self.store.get("system", "control") or {"entries_paused": True, "close_all": False, "generation": 0}
         try:
             account, positions, orders = self.broker.snapshot()
+            market_open=bool(self.broker.clock().get("is_open")) if hasattr(self.broker,"clock") else True
+            heartbeat.update(market_open=market_open,at=stamp())
+            self.store.put("system","worker",heartbeat)
+            if hasattr(self.store,"release_cash_reservation"):
+                for order in orders:
+                    cid=str(order.get("client_order_id") or "")
+                    if cid.startswith("reason-"):self.store.release_cash_reservation(cid)
             self.store.put("system", "paper_snapshot", {
                 "at": stamp(), "account": account, "positions": positions, "orders": orders,
                 "revision": "", "changing_during_read": False, "pre_submission": True})
@@ -399,7 +453,32 @@ class ExecutionWorker:
                 self.store.put("system", "active_card", active)
                 self.event("expiry", f"Trade Card {card['card_id']} expired; exits remain at Alpaca", card_id=card["card_id"])
                 return {"status": "expired"}
-            market_open=bool(self.broker.clock().get("is_open")) if hasattr(self.broker,"clock") else True
+            desired_entry_ids={client_order_id(card["card_id"],d["symbol"],"buy","entry") for d in card["decisions"]}
+            obsolete_all=[o for o in orders if self._order_role(o)=="entry"
+                      and str(o.get("client_order_id") or "").startswith("reason-")
+                      and str(o.get("client_order_id")) not in desired_entry_ids
+                      and o.get("status") not in FINAL_ORDER_STATES]
+            partial_obsolete=[o for o in obsolete_all if float(o.get("filled_qty") or 0)>0]
+            if partial_obsolete:
+                message="Replacement blocked: obsolete entry is partially filled; reconcile position and protective exits"
+                if hasattr(self.store,"pause_entries"):self.store.pause_entries(message)
+                else:
+                    blocked_control=self.store.get("system","control") or {}
+                    blocked_control.update(entries_paused=True,pause_reason=message,at=stamp())
+                    self.store.put("system","control",blocked_control)
+                active.update(status="replacement_blocked",updated_at=stamp(),
+                    results=[{"symbol":o.get("symbol"),"status":"partial-fill-reconciliation-required","order_id":o.get("id")} for o in partial_obsolete])
+                self.store.put("system","active_card",active);self._record_error(message)
+                return {"status":"replacement-blocked","results":active["results"]}
+            obsolete=[o for o in obsolete_all if float(o.get("filled_qty") or 0)==0]
+            if obsolete:
+                for order in obsolete:
+                    self._fence();self.broker.cancel(order["id"])
+                    self.event("replacement_cancel",f"Canceled obsolete entry for {order.get('symbol')}",order_id=order["id"],card_id=card["card_id"])
+                active.update(status="replacement_canceling",updated_at=stamp(),
+                    results=[{"symbol":o.get("symbol"),"status":"waiting-for-cancel","order_id":o.get("id")} for o in obsolete])
+                self.store.put("system","active_card",active)
+                return {"status":"replacement-canceling","results":active["results"]}
             position_map = {p["symbol"]: int(float(p["qty"])) for p in positions}
             evidence = market_evidence(self.broker, [d["symbol"] for d in card["decisions"]])
             prices = {e["symbol"]: e for e in evidence}
@@ -413,7 +492,9 @@ class ExecutionWorker:
                         available_cash = 0
                         break
                     available_cash -= remaining * float(limit_price)
-            open_reason = {o.get("symbol") for o in orders if str(o.get("client_order_id") or "").startswith("reason-")}
+            reservation_capacity=max(0,available_cash)
+            open_reason = {o.get("symbol") for o in orders if str(o.get("client_order_id") or "").startswith("reason-")
+                           and self._order_role(o) in ("entry","close")}
             results = []
             for decision in card["decisions"]:
                 symbol = decision["symbol"]
@@ -473,7 +554,9 @@ class ExecutionWorker:
                     exits = decision.get("exits")
                     payload.update(order_class="bracket", take_profit={"limit_price": _price(float(exits["take"]))},
                                    stop_loss={"stop_price": _price(float(exits["stop"]))})
-                order = self._submit(payload, card["card_id"], role)
+                order = self._submit(payload,card["card_id"],role,
+                    reserve_amount=required if not risk_reducing and side=="buy" else 0.0,
+                    available_cash=reservation_capacity)
                 if order and side == "buy":
                     available_cash -= abs(delta) * limit
                 results.append({"symbol": symbol, "status": "submitted" if order else "failed", "client_order_id": cid})
