@@ -13,6 +13,7 @@
 | `REASON_MARKET_DATA_FEED` | worker | no | Defaults to `iex`; never claim consolidated data |
 | `REASON_EXECUTION_ENABLED` | worker | yes | Must be exactly `true` to start paper worker |
 | `LOG_LEVEL` | worker | no | Sanitized logging level |
+| `REASON_BUILD_SHA` | API/worker | deployment supplied | Exact Git commit shown in health/heartbeat diagnostics |
 
 Reserved future AI settings must be server-only: provider key secret name, `AI_ENABLED=false`, allowlisted profile/model mappings, prices with verification date, maximum input/output tokens, per-request cap and monthly cap. Never expose provider credentials or permit a browser-selected arbitrary model.
 

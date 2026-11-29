@@ -17,6 +17,10 @@ This branch is a meaningful 1.0 foundation, **not production-ready and not yet p
 - Server-computed operational ages and session-aware incident severity foundation.
 - Partial-fill observations are recorded idempotently; idle ticks now persist broker snapshots.
 - Trade Card activation preserves owner/risk/uncertainty pauses. Resume is blocked while an order intent is unresolved.
+- Firestore activation/control updates are transactional. Worker writes carry a renewable lease generation, recheck fencing immediately before broker writes, and reserve entry cash durably until Alpaca exposes the order.
+- API and worker publish an explicit protocol/build identity; mismatches become critical incidents. Deployment scripts use commit tags resolved to immutable image digests.
+- Cloud Run scripts deploy a tagged no-traffic candidate, verify its public health/protocol response, then promote the exact revision and print the prior-revision rollback command.
+- Replacement cards cancel obsolete unfilled entry orders and wait for broker disappearance before submitting. A partially filled obsolete entry blocks replacement and pauses entries rather than risking loss of protective legs.
 - Close-all remains pending until a later broker snapshot verifies flat instead of claiming completion at submission.
 - Provider-abstracted AI gateway foundation with explicit enablement, server profiles, upper-bound cost estimation, idempotency, monthly cap and no automatic retry. It is not connected to a paid provider.
 - iPhone UI consumes server-derived incidents; offline commands disable and no command queue/replay was added.
@@ -31,18 +35,17 @@ This branch is a meaningful 1.0 foundation, **not production-ready and not yet p
 
 ## Remaining P0 work
 
-1. Firestore-transactional card activation and cash reservations.
-2. Renewable lease fencing generation rechecked immediately before every broker write.
-3. Role-aware bracket/OCO reconciliation and safe exit resizing.
-4. Execution-activity pagination and durable reconciliation watermark.
-5. Replacement-card state machine and terminal-order remainder handling.
-6. Close-all cancellation acknowledgement, fractional-position contract validation and verified-flat integration test.
-7. Immutable worker image digest, API/worker protocol handshake, canary deploy and tested rollback.
-8. Gated deployed lifecycle against the dedicated Alpaca paper account.
+1. Firestore-emulator concurrency tests for transactional activation, cash reservations and lease takeover.
+2. Complete bracket/OCO reconciliation and safe protective-exit resizing after partial fills/reductions.
+3. Execution-activity pagination and durable reconciliation watermark.
+4. Terminal-order remainder handling and protective-exit resize/migration after partial fills.
+5. Close-all cancellation acknowledgement, fractional-position contract validation and verified-flat integration test.
+6. Exercise the no-traffic/candidate promotion and rollback against the actual Google project.
+7. Gated deployed lifecycle against the dedicated Alpaca paper account.
 
 ## Verification
 
-- 72 pytest tests passed locally.
+- 82 pytest tests passed locally.
 - HTTP smoke, JavaScript syntax, Python compile, shell syntax and Docker build remain required in final CI verification.
 - No tests failed in the last local pytest run.
 - One dependency warning remains: Starlette TestClient reports its httpx compatibility layer as deprecated.

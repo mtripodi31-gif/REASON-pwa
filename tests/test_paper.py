@@ -14,6 +14,22 @@ class Store:
         self.put(c,k,v); return True
 
 
+class FencedStore(Store):
+    def __init__(self):
+        super().__init__();self.generation=3;self.lease_valid=True;self.reservations={}
+    def claim_lease(self,owner,ttl):
+        return {'owner':owner,'generation':self.generation} if self.lease_valid else None
+    def renew_lease(self,owner,generation,ttl):
+        return self.lease_valid and generation==self.generation
+    def reserve_cash(self,owner,generation,intent_id,amount,available_cash):
+        if not self.renew_lease(owner,generation,45):return False
+        if intent_id in self.reservations:return True
+        if sum(self.reservations.values())+amount>available_cash+1e-8:return False
+        self.reservations[intent_id]=amount;return True
+    def release_cash_reservation(self,intent_id):
+        return self.reservations.pop(intent_id,None) is not None
+
+
 class Broker:
     def __init__(self):
         self.settings=WorkerSettings('project','paper','key','secret','iex',True)
@@ -32,9 +48,9 @@ class Broker:
     def recent_orders(self): return copy.deepcopy(self.submitted)
 
 
-def card(decisions,expires=None):
+def card(decisions,expires=None,card_id='card-1'):
     now=datetime.now(timezone.utc)
-    return {'card_id':'card-1','expires_at':(expires or now+timedelta(hours=1)).isoformat(),'decisions':decisions}
+    return {'card_id':card_id,'expires_at':(expires or now+timedelta(hours=1)).isoformat(),'decisions':decisions}
 
 
 def decision(symbol='TQQQ',weight=.1):
@@ -72,6 +88,43 @@ def test_pre_submit_cash_recheck_blocks_aggregate_limit_buffer_overcommit():
     assert any(item.get('reason')=='insufficient unreserved broker cash' for item in result['results'])
 
 
+def test_lease_generation_is_rechecked_before_broker_write():
+    store,broker=FencedStore(),Broker();activate(store,card([decision()]))
+    original=store.reserve_cash
+    def lose_after_reserve(*args):
+        result=original(*args);store.lease_valid=False;return result
+    store.reserve_cash=lose_after_reserve
+    result=ExecutionWorker(store,broker,'worker').tick()
+    # Reservation is fenced first; loss before the external submit must stop the tick.
+    assert result['status']=='error' and not broker.submitted
+
+
+def test_restart_after_lost_lease_marks_unacknowledged_intent_unknown_without_retry():
+    store,broker=FencedStore(),Broker();activate(store,card([decision()]))
+    original=store.reserve_cash
+    def lose_after_reserve(*args):
+        result=original(*args);store.lease_valid=False;return result
+    store.reserve_cash=lose_after_reserve
+    ExecutionWorker(store,broker,'first').tick()
+    store.reserve_cash=original;store.lease_valid=True;store.generation=4
+    result=ExecutionWorker(store,broker,'second').tick()
+    cid=client_order_id('card-1','TQQQ','buy','entry')
+    assert result['status']=='evaluated' and not broker.submitted
+    assert store.get('order_intents',cid)['status']=='unknown'
+    assert store.get('system','control')['entries_paused'] is True
+
+
+def test_cash_reservation_is_durable_until_order_is_broker_visible():
+    store,broker=FencedStore(),Broker();activate(store,card([decision()]))
+    worker=ExecutionWorker(store,broker,'worker');worker.tick()
+    cid=broker.submitted[0]['client_order_id']
+    assert cid in store.reservations
+    assert store.get('order_intents',cid)['lease_generation']==3
+    broker.orders=[copy.deepcopy(broker.submitted[0])]
+    worker.tick()
+    assert cid not in store.reservations
+
+
 def test_pause_blocks_new_entry_but_allows_short_close():
     store,broker=Store(),Broker();broker.positions=[{'symbol':'QQQ','qty':'-5'}]
     activate(store,card([decision('QQQ',0)]));store.put('system','control',{'entries_paused':True,'close_all':False,'generation':1})
@@ -86,6 +139,36 @@ def test_expiry_cancels_only_reason_orders():
     activate(store,card([decision()],datetime.now(timezone.utc)-timedelta(seconds=1)))
     result=ExecutionWorker(store,broker,'worker').tick()
     assert result['status']=='expired' and broker.canceled==['one']
+
+
+def test_protective_order_does_not_masquerade_as_working_entry():
+    store,broker=Store(),Broker();broker.positions=[{'symbol':'SPY','qty':'10'}]
+    broker.orders=[{'id':'exit','symbol':'SPY','client_order_id':'reason-exit','status':'accepted','order_class':'oco'}]
+    activate(store,card([decision('SPY',.2)]))
+    result=ExecutionWorker(store,broker,'worker').tick()
+    assert any(item['status']=='submitted' for item in result['results'])
+    assert len(broker.submitted)==1
+
+
+def test_replacement_card_waits_for_obsolete_entry_cancellation():
+    store,broker=Store(),Broker();old_cid=client_order_id('old-card','QQQ','buy','entry')
+    broker.orders=[{'id':'old-order','symbol':'QQQ','client_order_id':old_cid,'status':'accepted','order_class':'bracket'}]
+    store.put('order_intents',old_cid,{'client_order_id':old_cid,'card_id':'old-card','role':'entry','status':'acknowledged'})
+    activate(store,card([decision('SPY',.1)],card_id='new-card'))
+    worker=ExecutionWorker(store,broker,'worker');first=worker.tick()
+    assert first['status']=='replacement-canceling' and broker.canceled==['old-order'] and not broker.submitted
+    broker.orders=[];second=worker.tick()
+    assert second['status']=='evaluated' and broker.submitted[0]['symbol']=='SPY'
+
+
+def test_replacement_never_cancels_partially_filled_entry_or_its_protection():
+    store,broker=Store(),Broker();old_cid=client_order_id('old-card','QQQ','buy','entry')
+    broker.orders=[{'id':'old-order','symbol':'QQQ','client_order_id':old_cid,'status':'partially_filled','filled_qty':'2','order_class':'bracket'}]
+    store.put('order_intents',old_cid,{'client_order_id':old_cid,'card_id':'old-card','role':'entry','status':'acknowledged'})
+    activate(store,card([decision('SPY',.1)],card_id='new-card'))
+    result=ExecutionWorker(store,broker,'worker').tick()
+    assert result['status']=='replacement-blocked' and not broker.canceled and not broker.submitted
+    assert store.get('system','control')['entries_paused'] is True
 
 
 def test_close_all_never_cancels_external_order_and_closes_both_sides():

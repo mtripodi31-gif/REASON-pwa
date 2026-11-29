@@ -12,6 +12,21 @@ class Store:
         if (c,k) in self.data:return False
         self.put(c,k,v);return True
     def recent(self,c,limit=20):return sorted([copy.deepcopy(v) for (col,k),v in self.data.items() if col==c],key=lambda v:v['at'],reverse=True)[:limit]
+
+
+class AtomicStore(Store):
+    def __init__(self):super().__init__();self.atomic_calls=0
+    def activate_card(self,card_id,record):
+        self.atomic_calls+=1;existing=self.get('cards',card_id);active=self.get('system','active_card')
+        if existing:
+            if existing['digest']!=record['digest']:return 'conflict'
+            if active and active.get('card',{}).get('card_id')==card_id:return 'duplicate'
+            if active:return 'duplicate_inactive'
+        else:self.put('cards',card_id,record)
+        control=self.get('system','control') or {'generation':0,'entries_paused':False,'close_all':False,'pause_reason':''}
+        control.update(generation=int(control.get('generation',0))+1,at=datetime.now(timezone.utc).isoformat())
+        self.put('system','active_card',record);self.put('system','control',control)
+        return 'active'
 class Broker:
     configured=True
     def snapshot(self):return dict(at=datetime.now(timezone.utc).isoformat(),account={'id':'paper-account','cash':'100000','equity':'100000'},positions=[],orders=[],revision='a'*64,changing_during_read=False)
@@ -108,6 +123,16 @@ def test_card_activation_preserves_owner_pause(setup):
     card=make_card(c)
     assert c.post('/api/cards',json=card,headers=AUTH).status_code==200
     assert s.get('system','control')['entries_paused'] is True
+
+
+def test_atomic_activation_path_repairs_interrupted_first_activation():
+    cfg=Settings('reason-512120','owner@example.com','key','app',alpaca_account='paper-account')
+    store=AtomicStore();app=create_app(cfg,store,lambda token:dict(uid='owner',email='owner@example.com',email_verified=True,firebase={'sign_in_provider':'google.com'}),Broker())
+    with TestClient(app) as client:
+        card=make_card(client);response=client.post('/api/cards',json=card,headers=AUTH)
+        assert response.status_code==200 and store.atomic_calls==1
+        assert store.get('system','active_card')['card']['card_id']=='test'
+        assert client.post('/api/cards',json=card,headers=AUTH).json()['status']=='duplicate'
 
 
 def test_resume_blocked_while_order_result_unresolved(setup):

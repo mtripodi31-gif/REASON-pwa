@@ -13,3 +13,5 @@ Rollback must not blindly restore an older worker while an order is uncertain.
 
 Firestore changes on this branch are additive. Never delete audit/order-intent records during rollback.
 
+The deployment scripts print an exact `gcloud run services update-traffic ... --to-revisions=<previous>=100` command after promotion. Record it with the image digest before changing the worker.
+

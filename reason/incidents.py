@@ -16,7 +16,7 @@ def _age(value, now):
         return None
 
 
-def evaluate_health(*, worker=None, snapshot=None, control=None, errors=None, credentials_configured=False, market_open=False, now=None):
+def evaluate_health(*, worker=None, snapshot=None, control=None, errors=None, credentials_configured=False, market_open=False, expected_protocol=None, now=None):
     now = now or datetime.now(timezone.utc)
     worker, control, errors = worker or {}, control or {}, errors or []
     worker_age, snapshot_age = _age(worker.get("at"), now), _age((snapshot or {}).get("at"), now)
@@ -28,6 +28,8 @@ def evaluate_health(*, worker=None, snapshot=None, control=None, errors=None, cr
     if worker_age is None or worker_age >= 45 or worker.get("status") != "running":
         severity = "critical" if market_open or control.get("close_all") else "warning"
         add("worker-stale", severity, "Paper worker heartbeat is stale or stopped")
+    if expected_protocol and worker and worker.get("protocol_version")!=expected_protocol:
+        add("protocol-mismatch","critical","API and paper worker protocol versions do not match")
     if snapshot_age is None or snapshot_age >= (120 if market_open else 3600):
         add("snapshot-stale", "critical" if market_open else "info", "Broker snapshot is stale")
     if control.get("close_all"):
