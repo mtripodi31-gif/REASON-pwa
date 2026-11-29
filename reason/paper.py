@@ -17,14 +17,16 @@ import urllib.parse
 import urllib.request
 import uuid
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from .engine import parse
 
 log = logging.getLogger("reason.paper")
 PRIMARY = ("TQQQ", "SQQQ", "UPRO", "SPXU", "UDOW", "SDOW")
 BENCHMARKS = ("SPY", "DIA", "QQQ")
-FINAL_ORDER_STATES = {"filled", "canceled", "expired", "rejected", "replaced", "done_for_day"}
+# ``done_for_day`` is deliberately not final: Alpaca documents that it can
+# become executable again on the next trading day.
+FINAL_ORDER_STATES = {"filled", "canceled", "expired", "rejected", "replaced", "calculated"}
 PROTOCOL_VERSION = "reason.paper-protocol.v1"
 
 
@@ -129,6 +131,24 @@ class AlpacaPaper:
     def recent_orders(self):
         return self._request(self.TRADING, "GET", "/v2/orders?status=all&limit=100&nested=true&direction=desc")
 
+    def account_activities(self, *, page_token=None, after=None, page_size=100):
+        """Return one ascending page of fill activities.
+
+        Alpaca's activity ID is the pagination token.  The worker owns the
+        multi-page loop so it can advance its durable watermark only after a
+        complete, bounded read.
+        """
+        params = {"direction": "asc", "page_size": str(min(max(int(page_size), 1), 100))}
+        if page_token:
+            params["page_token"] = page_token
+        if after:
+            params["after"] = after
+        return self._request(
+            self.TRADING,
+            "GET",
+            "/v2/account/activities/FILL?" + urllib.parse.urlencode(params),
+        )
+
     def snapshots(self, symbols):
         symbols = list(dict.fromkeys(symbols))[:30]
         if not symbols:
@@ -169,6 +189,18 @@ class AlpacaPaper:
         query = urllib.parse.urlencode({"client_order_id": client_id})
         try:
             return self._request(self.TRADING, "GET", "/v2/orders:by_client_order_id?" + query)
+        except PaperError as exc:
+            if "HTTP 404" in str(exc):
+                return None
+            raise
+
+    def order_by_id(self, order_id):
+        try:
+            return self._request(
+                self.TRADING,
+                "GET",
+                "/v2/orders/" + urllib.parse.quote(str(order_id), safe="") + "?nested=true",
+            )
         except PaperError as exc:
             if "HTTP 404" in str(exc):
                 return None
@@ -289,8 +321,140 @@ class ExecutionWorker:
                 self.store.put("system", "control", control)
         return record
 
+    @staticmethod
+    def _walk_orders(orders):
+        """Yield top-level and nested orders with inherited REASON ownership."""
+        def walk(order, parent=None, owned=False):
+            cid = str(order.get("client_order_id") or "")
+            is_owned = owned or cid.startswith("reason-")
+            yield order, parent, is_owned
+            for leg in order.get("legs") or []:
+                yield from walk(leg, order, is_owned)
+        for order in orders or []:
+            yield from walk(order)
+
+    def _activity_pages(self, cursor):
+        """Read a bounded activity batch without advancing durable state."""
+        page_size, max_pages = 100, 20
+        token = cursor.get("last_activity_id")
+        after = None if token else cursor.get("bootstrap_after")
+        pages = []
+        for _ in range(max_pages):
+            page = self.broker.account_activities(
+                page_token=token, after=after, page_size=page_size
+            ) or []
+            pages.extend(page)
+            if len(page) < page_size:
+                return pages
+            next_token = str(page[-1].get("id") or "")
+            if not next_token or next_token == token:
+                raise PaperError("Execution activity pagination did not advance")
+            token, after = next_token, None
+        raise PaperError("Execution activity pagination exceeded configured bound")
+
+    def _record_activity_fills(self, recent_orders):
+        cursor = self.store.get("system", "execution_cursor") or {}
+        if not cursor:
+            cursor = {
+                "bootstrap_after": (datetime.now(timezone.utc) - timedelta(days=7)).isoformat(),
+                "last_activity_id": None,
+            }
+        activities = self._activity_pages(cursor)
+        owned_orders = {}
+        for order, _parent, owned in self._walk_orders(recent_orders):
+            if owned and order.get("id"):
+                owned_orders[str(order["id"])] = order
+        last_id = cursor.get("last_activity_id")
+        for activity in activities:
+            activity_id = str(activity.get("id") or "")
+            if not activity_id:
+                raise PaperError("Execution activity missing pagination ID")
+            last_id = activity_id
+            broker_order_id = str(activity.get("order_id") or "")
+            order = owned_orders.get(broker_order_id)
+            if not order and broker_order_id and hasattr(self.broker, "order_by_id"):
+                order = self.broker.order_by_id(broker_order_id)
+                if order and str(order.get("client_order_id") or "").startswith("reason-"):
+                    owned_orders[broker_order_id] = order
+                else:
+                    order = None
+            if not order:
+                continue
+            cid = str(order.get("client_order_id") or "")
+            fill_id = hashlib.sha256(("activity|" + activity_id).encode()).hexdigest()[:32]
+            leaves = float(activity.get("leaves_qty") or 0)
+            record = {
+                "id": fill_id,
+                "activity_id": activity_id,
+                "at": activity.get("transaction_time") or stamp(),
+                "symbol": activity.get("symbol") or order.get("symbol"),
+                "side": activity.get("side") or order.get("side"),
+                "qty": activity.get("qty"),
+                "cumulative_qty": activity.get("cum_qty"),
+                "remaining_qty": activity.get("leaves_qty"),
+                "price": activity.get("price"),
+                "client_order_id": cid,
+                "broker_order_id": activity.get("order_id"),
+                "partial": leaves > 0,
+                "broker_status": "partially_filled" if leaves > 0 else "filled",
+            }
+            if self.store.create("fills", fill_id, record):
+                label = "partially filled" if record["partial"] else "filled"
+                self.event(
+                    "partial_fill" if record["partial"] else "fill",
+                    f"{str(record['side']).upper()} {record['qty']} {record['symbol']} {label}",
+                    broker_order_id=record["broker_order_id"],
+                    activity_id=activity_id,
+                )
+            intent = self.store.get("order_intents", cid) if cid else None
+            if intent:
+                cumulative = float(activity.get("cum_qty") or 0)
+                intent.update(
+                    filled_qty=max(float(intent.get("filled_qty") or 0), cumulative),
+                    remaining_qty=leaves,
+                    last_activity_id=activity_id,
+                    updated_at=stamp(),
+                )
+                self.store.put("order_intents", cid, intent)
+        # Advance only after every page and write completed. Reprocessing after a
+        # crash is harmless because fill documents use the immutable activity ID.
+        if last_id:
+            self.store.put("system", "execution_cursor", {
+                "last_activity_id": last_id,
+                "bootstrap_after": cursor.get("bootstrap_after"),
+                "updated_at": stamp(),
+            })
+
+    def _reconcile_order_intents(self, recent_orders):
+        for order, _parent, owned in self._walk_orders(recent_orders):
+            cid = str(order.get("client_order_id") or "")
+            if not owned or not cid:
+                continue
+            intent = self.store.get("order_intents", cid)
+            if not intent:
+                continue
+            qty = float(order.get("qty") or intent.get("qty") or 0)
+            filled = float(order.get("filled_qty") or 0)
+            status = str(order.get("status") or "")
+            intent.update(
+                broker_order_id=order.get("id") or intent.get("broker_order_id"),
+                broker_status=status,
+                filled_qty=max(float(intent.get("filled_qty") or 0), filled),
+                remaining_qty=max(0.0, qty - filled),
+                terminal_partial=status in FINAL_ORDER_STATES and 0 < filled < qty,
+                updated_at=stamp(),
+            )
+            self.store.put("order_intents", cid, intent)
+            if status in FINAL_ORDER_STATES and hasattr(self.store, "release_cash_reservation"):
+                self.store.release_cash_reservation(cid)
+
     def _reconcile_fills(self):
-        if not hasattr(self.broker,"recent_orders"):return
+        if not hasattr(self.broker,"recent_orders"):return []
+        recent = self.broker.recent_orders() or []
+        self._reconcile_order_intents(recent)
+        if hasattr(self.broker, "account_activities"):
+            self._record_activity_fills(recent)
+            return recent
         def walk(order,owned=False):
             cid=str(order.get("client_order_id") or "");owned=owned or cid.startswith("reason-")
             if owned and order.get("status") in ("partially_filled","filled") and float(order.get("filled_qty") or 0)>0:
@@ -303,10 +467,146 @@ class ExecutionWorker:
                     label="partially filled" if record["partial"] else "filled"
                     self.event("partial_fill" if record["partial"] else "fill",f"{str(record['side']).upper()} {record['qty']} {record['symbol']} {label}",broker_order_id=record['broker_order_id'])
             for leg in order.get("legs") or []:walk(leg,owned)
-        for order in self.broker.recent_orders() or []:
+        for order in recent:
             walk(order)
             if order.get("status") in FINAL_ORDER_STATES and hasattr(self.store,"release_cash_reservation"):
                 self.store.release_cash_reservation(str(order.get("client_order_id") or ""))
+        return recent
+
+    @staticmethod
+    def _exit_prices(order):
+        take = stop = None
+        for leg in order.get("legs") or []:
+            role = leg.get("group_role")
+            order_type = leg.get("type") or leg.get("order_type")
+            if role == "take_profit" or (order_type == "limit" and leg.get("limit_price") is not None):
+                take = leg.get("limit_price")
+            if role == "stop_loss" or order_type in ("stop", "stop_limit"):
+                stop = leg.get("stop_price")
+        return take, stop
+
+    def _pause_for_protection(self, reason):
+        if hasattr(self.store, "pause_entries"):
+            self.store.pause_entries(reason)
+        else:
+            control = self.store.get("system", "control") or {}
+            control.update(entries_paused=True, pause_reason=reason, at=stamp())
+            self.store.put("system", "control", control)
+
+    def _reconcile_partial_entry_protection(self, positions, open_orders, recent_orders=None):
+        """Cancel partial brackets and migrate the filled shares to an OCO.
+
+        Alpaca holds bracket exits until the entry is completely filled. A
+        partial entry therefore cannot be treated as protected. The migration
+        is durable and requires cancel acknowledgement before the OCO write.
+        """
+        state = self.store.get("system", "protection_migrations") or {"items": {}}
+        items = dict(state.get("items") or {})
+        open_by_cid = {str(o.get("client_order_id") or ""): o for o in open_orders or []}
+        position_qty = {p.get("symbol"): max(0.0, float(p.get("qty") or 0)) for p in positions or []}
+
+        candidates = {}
+        for order in list(open_orders or []) + list(recent_orders or []):
+            cid = str(order.get("client_order_id") or "")
+            if not cid.startswith("reason-") or self._order_role(order) != "entry":
+                continue
+            candidates.setdefault(cid, order)
+        for cid, order in candidates.items():
+            filled, total = float(order.get("filled_qty") or 0), float(order.get("qty") or 0)
+            status = str(order.get("status") or "")
+            if status != "partially_filled" and status not in FINAL_ORDER_STATES:
+                continue
+            if not (0 < filled < total):
+                continue
+            migration = items.get(cid)
+            if not migration:
+                take, stop = self._exit_prices(order)
+                if take is None or stop is None:
+                    message = f"Partial {order.get('symbol')} entry has no verifiable bracket exit prices"
+                    self._pause_for_protection(message)
+                    self._record_error(message, broker_order_id=order.get("id"))
+                    return {"status": "protection-blocked", "symbol": order.get("symbol")}
+                migration = {
+                    "entry_client_order_id": cid,
+                    "entry_order_id": order.get("id"),
+                    "card_id": (self.store.get("order_intents", cid) or {}).get("card_id", "recovery"),
+                    "symbol": order.get("symbol"),
+                    "qty": filled,
+                    "take": str(take),
+                    "stop": str(stop),
+                    "state": "cancel_acknowledged" if status in FINAL_ORDER_STATES else "cancel_requested",
+                    "created_at": stamp(),
+                }
+                items[cid] = migration
+                self.store.put("system", "protection_migrations", {"items": items, "updated_at": stamp()})
+                self._pause_for_protection(f"Protecting partial {order.get('symbol')} fill")
+            if status in FINAL_ORDER_STATES:
+                continue
+            if migration.get("state") == "cancel_requested":
+                # Safe after a crash between durable migration creation and the
+                # broker acknowledgement: cancel is idempotently retried while
+                # the partial parent remains open.
+                self._fence()
+                self.broker.cancel(order["id"])
+                self.event("partial_entry_cancel", f"Canceled remaining {order.get('symbol')} entry before OCO migration", order_id=order["id"])
+                return {"status": "protection-canceling", "symbol": order.get("symbol")}
+
+        for cid, migration in items.items():
+            if migration.get("state") == "complete":
+                symbol = migration["symbol"]
+                if position_qty.get(symbol, 0.0) <= 0:
+                    continue
+                protective_cid = migration.get("protective_client_order_id")
+                if protective_cid and protective_cid in open_by_cid:
+                    continue
+                message = f"Protective OCO for partial {symbol} position is no longer visible"
+                migration.update(state="protection_lost", updated_at=stamp(), error=message)
+                self.store.put("system", "protection_migrations", {"items": items, "updated_at": stamp()})
+                self._pause_for_protection(message)
+                self._record_error(message, client_order_id=protective_cid)
+                return {"status": "protection-blocked", "symbol": symbol}
+            if migration.get("state") == "protection_lost":
+                return {"status": "protection-blocked", "symbol": migration["symbol"]}
+            symbol = migration["symbol"]
+            if cid in open_by_cid:
+                return {"status": "protection-canceling", "symbol": symbol}
+            qty = min(float(migration.get("qty") or 0), position_qty.get(symbol, 0.0))
+            if qty <= 0:
+                migration.update(state="complete", completed_at=stamp(), reason="position already flat")
+                self.store.put("system", "protection_migrations", {"items": items, "updated_at": stamp()})
+                continue
+            recovery_cid = migration.get("protective_client_order_id") or client_order_id(
+                "protect-" + cid, symbol, "sell", "protective"
+            )
+            visible = open_by_cid.get(recovery_cid)
+            if visible:
+                migration.update(state="complete", completed_at=stamp(), protective_order_id=visible.get("id"))
+                self.store.put("system", "protection_migrations", {"items": items, "updated_at": stamp()})
+                self.event("protection_restored", f"Verified OCO protection for {qty:g} {symbol}", order_id=visible.get("id"))
+                continue
+            payload = {
+                "symbol": symbol,
+                "qty": str(int(qty) if qty.is_integer() else qty),
+                "side": "sell",
+                "type": "limit",
+                "limit_price": _price(float(migration["take"])),
+                "time_in_force": "gtc",
+                "extended_hours": False,
+                "client_order_id": recovery_cid,
+                "position_intent": "sell_to_close",
+                "order_class": "oco",
+                "take_profit": {"limit_price": _price(float(migration["take"]))},
+                "stop_loss": {"stop_price": _price(float(migration["stop"]))},
+            }
+            migration.update(state="submitting", protective_client_order_id=recovery_cid, updated_at=stamp())
+            self.store.put("system", "protection_migrations", {"items": items, "updated_at": stamp()})
+            order = self._submit(payload, migration.get("card_id", "recovery"), "protective")
+            if order:
+                migration.update(state="submitted", protective_order_id=order.get("id"), updated_at=stamp())
+                self.store.put("system", "protection_migrations", {"items": items, "updated_at": stamp()})
+                return {"status": "protection-submitted", "symbol": symbol}
+            return {"status": "protection-blocked", "symbol": symbol}
+        return None
 
     def _order_role(self,order):
         cid=str(order.get("client_order_id") or "")
@@ -428,7 +728,7 @@ class ExecutionWorker:
             self.store.put("system", "paper_snapshot", {
                 "at": stamp(), "account": account, "positions": positions, "orders": orders,
                 "revision": "", "changing_during_read": False, "pre_submission": True})
-            self._reconcile_fills()
+            recent_orders = self._reconcile_fills()
             if account.get("id") != self.broker.settings.account_id:
                 raise PaperError("Bound paper account changed")
             if control.get("close_all"):
@@ -441,6 +741,9 @@ class ExecutionWorker:
                 control.update(close_all=True, entries_paused=True, liquidation_state="verifying-flat", at=stamp())
                 self.store.put("system", "control", control)
                 return {"status": "close-all-pending"}
+            protection = self._reconcile_partial_entry_protection(positions, orders, recent_orders)
+            if protection:
+                return protection
             active = self.store.get("system", "active_card")
             if not active:
                 return {"status": "idle"}

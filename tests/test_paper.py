@@ -203,3 +203,115 @@ def test_partial_fill_is_recorded_idempotently_then_final_fill_is_distinct():
     order.update(status='filled',filled_qty='3',filled_avg_price='101')
     worker.tick();fills=[v for (c,k),v in store.data.items() if c=='fills']
     assert len(fills)==2 and any(not f['partial'] for f in fills)
+
+
+class ActivityBroker(Broker):
+    def __init__(self, activities):
+        super().__init__();self.activities=activities;self.activity_calls=[]
+    def account_activities(self, *, page_token=None, after=None, page_size=100):
+        self.activity_calls.append((page_token,after,page_size))
+        start=0
+        if page_token:
+            start=next(i+1 for i,item in enumerate(self.activities) if item['id']==page_token)
+        return copy.deepcopy(self.activities[start:start+page_size])
+
+
+def test_execution_activities_paginate_and_advance_durable_cursor_once_complete():
+    activities=[]
+    for index in range(101):
+        activities.append({'id':f'a-{index:03d}','order_id':'o1','activity_type':'FILL',
+            'symbol':'SPY','side':'buy','qty':'1','cum_qty':str(index+1),
+            'leaves_qty':str(100-index if index<100 else 0),'price':'100',
+            'transaction_time':datetime.now(timezone.utc).isoformat()})
+    store,broker=Store(),ActivityBroker(activities)
+    broker.submitted=[{'id':'o1','client_order_id':'reason-one','symbol':'SPY','side':'buy',
+        'qty':'101','filled_qty':'101','status':'filled'}]
+    worker=ExecutionWorker(store,broker,'worker');worker.tick()
+    fills=[value for (collection,_),value in store.data.items() if collection=='fills']
+    assert len(fills)==101
+    assert store.get('system','execution_cursor')['last_activity_id']=='a-100'
+    assert broker.activity_calls[0][0] is None and broker.activity_calls[1][0]=='a-099'
+    worker.tick()
+    assert len([value for (collection,_),value in store.data.items() if collection=='fills'])==101
+    assert broker.activity_calls[-1][0]=='a-100'
+
+
+def test_partial_bracket_is_canceled_then_filled_shares_receive_visible_oco():
+    store,broker=Store(),Broker();old_cid=client_order_id('old-card','QQQ','buy','entry')
+    partial={'id':'old-order','symbol':'QQQ','client_order_id':old_cid,'status':'partially_filled',
+        'qty':'10','filled_qty':'2','order_class':'bracket','legs':[
+            {'id':'take','symbol':'QQQ','group_role':'take_profit','type':'limit','limit_price':'115','status':'held'},
+            {'id':'stop','symbol':'QQQ','group_role':'stop_loss','type':'stop','stop_price':'90','status':'held'}]}
+    broker.orders=[partial];broker.positions=[{'symbol':'QQQ','qty':'2'}]
+    store.put('order_intents',old_cid,{'client_order_id':old_cid,'card_id':'old-card','role':'entry','status':'acknowledged','qty':'10'})
+    activate(store,card([decision('SPY',.1)],card_id='new-card'))
+    worker=ExecutionWorker(store,broker,'worker')
+    first=worker.tick()
+    assert first['status']=='protection-canceling' and broker.canceled==['old-order']
+    assert store.get('system','control')['entries_paused'] is True
+    broker.orders=[]
+    second=worker.tick()
+    assert second['status']=='protection-submitted'
+    protective=broker.submitted[-1]
+    assert protective['order_class']=='oco' and protective['qty']=='2'
+    assert protective['take_profit']['limit_price']=='115.00'
+    assert protective['stop_loss']['stop_price']=='90.00'
+    broker.orders=[copy.deepcopy(protective)]
+    worker.tick()
+    migration=store.get('system','protection_migrations')['items'][old_cid]
+    assert migration['state']=='complete' and migration['protective_order_id']==protective['id']
+    broker.orders=[]
+    lost=worker.tick()
+    assert lost['status']=='protection-blocked'
+    assert store.get('system','protection_migrations')['items'][old_cid]['state']=='protection_lost'
+
+
+def test_partial_bracket_without_verifiable_exit_prices_fails_closed():
+    store,broker=Store(),Broker();cid=client_order_id('old-card','QQQ','buy','entry')
+    broker.orders=[{'id':'old-order','symbol':'QQQ','client_order_id':cid,'status':'partially_filled',
+        'qty':'10','filled_qty':'2','order_class':'bracket','legs':[]}]
+    store.put('order_intents',cid,{'client_order_id':cid,'card_id':'old-card','role':'entry','status':'acknowledged','qty':'10'})
+    activate(store,card([decision('SPY',.1)],card_id='new-card'))
+    result=ExecutionWorker(store,broker,'worker').tick()
+    assert result['status']=='protection-blocked' and not broker.canceled and not broker.submitted
+    assert store.get('system','control')['entries_paused'] is True
+
+
+def test_partial_migration_retries_cancel_after_restart_before_acknowledgement():
+    store,broker=Store(),Broker();cid=client_order_id('old-card','QQQ','buy','entry')
+    partial={'id':'old-order','symbol':'QQQ','client_order_id':cid,'status':'partially_filled',
+        'qty':'10','filled_qty':'2','order_class':'bracket','legs':[
+            {'group_role':'take_profit','type':'limit','limit_price':'115'},
+            {'group_role':'stop_loss','type':'stop','stop_price':'90'}]}
+    broker.orders=[partial];broker.positions=[{'symbol':'QQQ','qty':'2'}]
+    store.put('order_intents',cid,{'client_order_id':cid,'card_id':'old-card','role':'entry','qty':'10'})
+    store.put('system','protection_migrations',{'items':{cid:{'entry_client_order_id':cid,
+        'entry_order_id':'old-order','card_id':'old-card','symbol':'QQQ','qty':2,
+        'take':'115','stop':'90','state':'cancel_requested'}}})
+    worker=ExecutionWorker(store,broker,'restarted')
+    result=worker.tick()
+    assert result['status']=='protection-canceling' and broker.canceled==['old-order']
+
+
+def test_restart_discovers_terminal_partial_and_submits_recovery_oco():
+    store,broker=Store(),Broker();cid=client_order_id('old-card','QQQ','buy','entry')
+    terminal={'id':'old-order','symbol':'QQQ','client_order_id':cid,'status':'canceled',
+        'qty':'10','filled_qty':'2','order_class':'bracket','legs':[
+            {'group_role':'take_profit','type':'limit','limit_price':'115','status':'canceled'},
+            {'group_role':'stop_loss','type':'stop','stop_price':'90','status':'canceled'}]}
+    broker.submitted=[terminal];broker.positions=[{'symbol':'QQQ','qty':'2'}]
+    store.put('order_intents',cid,{'client_order_id':cid,'card_id':'old-card','role':'entry','qty':'10'})
+    result=ExecutionWorker(store,broker,'restarted').tick()
+    assert result['status']=='protection-submitted'
+    assert broker.submitted[-1]['order_class']=='oco' and broker.submitted[-1]['qty']=='2'
+    assert not broker.canceled
+
+
+def test_done_for_day_is_not_treated_as_terminal_remainder():
+    store,broker=FencedStore(),Broker();cid='reason-day-order';store.reservations[cid]=50
+    store.put('order_intents',cid,{'client_order_id':cid,'role':'entry','qty':'10','status':'acknowledged'})
+    broker.submitted=[{'id':'o1','client_order_id':cid,'symbol':'SPY','side':'buy','qty':'10',
+        'filled_qty':'2','status':'done_for_day'}]
+    ExecutionWorker(store,broker,'worker').tick()
+    assert cid in store.reservations
+    assert store.get('order_intents',cid)['terminal_partial'] is False
