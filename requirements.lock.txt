@@ -9,7 +9,7 @@ click==8.5.0
 cryptography==50.0.2
 fastapi==0.143.3
 firebase_admin==7.7.0
-google-api-core==2.42.0
+google-api-core==2.44.0
 google-auth==2.62.0
 google-cloud-core==2.8.0
 google-cloud-firestore==2.34.1
