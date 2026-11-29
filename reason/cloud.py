@@ -15,7 +15,7 @@ from fastapi import FastAPI, Depends, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import Field, StrictInt, ValidationError
 from .engine import Decision, StrictModel, parse
-from .paper import AlpacaPaper, WorkerSettings, PRIMARY, BENCHMARKS, market_evidence, PaperError
+from .paper import AlpacaPaper, WorkerSettings, PRIMARY, BENCHMARKS, PROTOCOL_VERSION, market_evidence, PaperError
 from .incidents import evaluate_health
 from .risk import analyze_targets
 
@@ -84,11 +84,104 @@ class FirestoreStore:
             doc=ref.get(transaction=tx);value=doc.to_dict() if doc.exists else {}
             current=datetime.now(timezone.utc);expires=value.get('expires_at')
             if expires and expires.tzinfo is None:expires=expires.replace(tzinfo=timezone.utc)
-            if value.get('owner') not in (None,owner) and expires and expires>current:return False
+            if value.get('owner') not in (None,owner) and expires and expires>current:return None
             generation=int(value.get('generation',0))+(1 if value.get('owner')!=owner else 0)
-            tx.set(ref,{'owner':owner,'generation':generation,'expires_at':current+timedelta(seconds=ttl_seconds),'at':current})
-            return True
+            token={'owner':owner,'generation':generation,'expires_at':current+timedelta(seconds=ttl_seconds),'at':current}
+            tx.set(ref,token)
+            return token
         return claim(transaction)
+    def renew_lease(self,owner,generation,ttl_seconds):
+        from google.cloud import firestore
+        ref=self.client.collection('system').document('worker_lease');transaction=self.client.transaction()
+        @firestore.transactional
+        def renew(tx):
+            doc=ref.get(transaction=tx);value=doc.to_dict() if doc.exists else {}
+            if value.get('owner')!=owner or int(value.get('generation',-1))!=int(generation):return False
+            current=datetime.now(timezone.utc);value.update(expires_at=current+timedelta(seconds=ttl_seconds),at=current)
+            tx.set(ref,value);return True
+        return renew(transaction)
+    def reserve_cash(self,owner,generation,intent_id,amount,available_cash):
+        """Atomically fence a paper write and reserve cash until broker visibility."""
+        from google.cloud import firestore
+        lease_ref=self.client.collection('system').document('worker_lease')
+        state_ref=self.client.collection('system').document('cash_reservations');transaction=self.client.transaction()
+        @firestore.transactional
+        def reserve(tx):
+            lease_doc=lease_ref.get(transaction=tx);lease=lease_doc.to_dict() if lease_doc.exists else {}
+            if lease.get('owner')!=owner or int(lease.get('generation',-1))!=int(generation):return False
+            current=datetime.now(timezone.utc);expires=lease.get('expires_at')
+            if expires and expires.tzinfo is None:expires=expires.replace(tzinfo=timezone.utc)
+            if not expires or expires<=current:return False
+            state_doc=state_ref.get(transaction=tx);state=state_doc.to_dict() if state_doc.exists else {}
+            reservations=dict(state.get('reservations') or {})
+            if intent_id in reservations:return True
+            if sum(float(v) for v in reservations.values())+float(amount)>float(available_cash)+1e-8:return False
+            reservations[intent_id]=float(amount)
+            tx.set(state_ref,{'reservations':reservations,'at':current,'lease_generation':generation})
+            return True
+        return reserve(transaction)
+    def release_cash_reservation(self,intent_id):
+        from google.cloud import firestore
+        ref=self.client.collection('system').document('cash_reservations');transaction=self.client.transaction()
+        @firestore.transactional
+        def release(tx):
+            doc=ref.get(transaction=tx);state=doc.to_dict() if doc.exists else {}
+            reservations=dict(state.get('reservations') or {})
+            if intent_id not in reservations:return False
+            reservations.pop(intent_id,None);tx.set(ref,{'reservations':reservations,'at':datetime.now(timezone.utc)})
+            return True
+        return release(transaction)
+    def activate_card(self,card_id,record):
+        """Create/activate a card and preserve control state in one transaction."""
+        from google.cloud import firestore
+        card_ref=self.client.collection('cards').document(card_id)
+        active_ref=self.client.collection('system').document('active_card')
+        control_ref=self.client.collection('system').document('control')
+        event_ref=self.client.collection('events').document(uuid.uuid4().hex)
+        transaction=self.client.transaction()
+        @firestore.transactional
+        def activate(tx):
+            card_doc=card_ref.get(transaction=tx);active_doc=active_ref.get(transaction=tx);control_doc=control_ref.get(transaction=tx)
+            existing=card_doc.to_dict() if card_doc.exists else None
+            active=active_doc.to_dict() if active_doc.exists else None
+            if existing:
+                if existing.get('digest')!=record['digest']:return 'conflict'
+                if active and active.get('card',{}).get('card_id')==card_id:return 'duplicate'
+                if active:return 'duplicate_inactive'
+            else:tx.create(card_ref,record)
+            control=control_doc.to_dict() if control_doc.exists else {}
+            control.setdefault('entries_paused',False);control.setdefault('close_all',False);control.setdefault('pause_reason','')
+            control.update(generation=int(control.get('generation',0))+1,at=datetime.now(timezone.utc).isoformat())
+            activated=dict(record)
+            previous_id=(active or {}).get('card',{}).get('card_id')
+            if previous_id and previous_id!=card_id:activated['replaces_card_id']=previous_id
+            event={'id':event_ref.id,'at':datetime.now(timezone.utc).isoformat(),'kind':'card','message':f'Trade Card {card_id} activated','card_id':card_id,'replaces_card_id':previous_id}
+            tx.set(active_ref,activated);tx.set(control_ref,control);tx.set(event_ref,event)
+            return 'active'
+        return activate(transaction)
+    def update_control(self,action,message=None):
+        from google.cloud import firestore
+        control_ref=self.client.collection('system').document('control')
+        event_ref=self.client.collection('events').document(uuid.uuid4().hex);transaction=self.client.transaction()
+        @firestore.transactional
+        def update(tx):
+            doc=control_ref.get(transaction=tx);current=doc.to_dict() if doc.exists else {}
+            current.update(entries_paused=action!='resume',close_all=action=='close-all',
+                pause_reason=(message or 'Owner command') if action!='resume' else '',
+                generation=int(current.get('generation',0))+1,at=datetime.now(timezone.utc).isoformat())
+            event={'id':event_ref.id,'at':datetime.now(timezone.utc).isoformat(),'kind':'control','message':action}
+            tx.set(control_ref,current);tx.set(event_ref,event);return current
+        return update(transaction)
+    def pause_entries(self,reason):
+        from google.cloud import firestore
+        ref=self.client.collection('system').document('control');transaction=self.client.transaction()
+        @firestore.transactional
+        def pause(tx):
+            doc=ref.get(transaction=tx);current=doc.to_dict() if doc.exists else {}
+            current.update(entries_paused=True,pause_reason=reason,
+                generation=int(current.get('generation',0))+1,at=datetime.now(timezone.utc).isoformat())
+            tx.set(ref,current);return current
+        return pause(transaction)
 
 class GoogleVerifier:
     def __init__(self,project):self.project=project;self._app=None
@@ -182,7 +275,8 @@ def create_app(settings=None,store=None,verify=None,broker=None,market=None):
     async def bad(request,exc):return JSONResponse({'detail':str(exc)},422)
     @app.get('/health')
     @app.get('/healthz')
-    def health():return {'status':'ok','release':'reason-1.0-rc','paper_only':True}
+    def health():return {'status':'ok','release':'reason-1.0-rc','paper_only':True,
+        'protocol_version':PROTOCOL_VERSION,'build_sha':os.environ.get('REASON_BUILD_SHA','unknown')}
     @app.get('/api/config')
     def config():return {'firebase':{'apiKey':cfg.api_key,'appId':cfg.app_id,'projectId':cfg.project,'authDomain':cfg.project+'.firebaseapp.com'},'paper_only':True}
     @app.get('/api/me')
@@ -197,7 +291,8 @@ def create_app(settings=None,store=None,verify=None,broker=None,market=None):
         cards=sorted(cards,key=lambda item:item['at'],reverse=True)[:20]
         snapshot=store.get('system','paper_snapshot');control_state=store.get('system','control');errors=store.recent('errors')
         health=evaluate_health(worker=worker,snapshot=snapshot,control=control_state,errors=errors,
-            credentials_configured=broker.configured,market_open=bool((worker or {}).get('market_open')))
+            credentials_configured=broker.configured,market_open=bool((worker or {}).get('market_open')),
+            expected_protocol=PROTOCOL_VERSION)
         return dict(mode='paper',paper_only=True,execution_enabled=running and bool(worker.get('execution_enabled')),
             worker_running=running,worker=worker,control=store.get('system','control'),active_card=store.get('system','active_card'),
             credentials_configured=broker.configured,snapshot=snapshot,cards=cards,
@@ -283,6 +378,11 @@ def create_app(settings=None,store=None,verify=None,broker=None,market=None):
         risk=analyze_targets(targets,equity=equity)
         if risk['blocks']:raise HTTPException(422,{'message':'Risk validation blocked card','violations':risk['blocks']})
         record=dict(at=timestamp(),status=status,digest=digest,card=card,revision=card['revision'],risk=risk)
+        if hasattr(store,'activate_card'):
+            activated=store.activate_card(card['card_id'],record)
+            if activated=='conflict':raise HTTPException(409,'Card ID already used for different content')
+            if activated in ('duplicate','duplicate_inactive'):return {'status':activated,'paper_only':True}
+            return {'status':status,'paper_only':True}
         if not store.create('cards',card['card_id'],record):
             existing=store.get('cards',card['card_id'])
             if existing['digest']!=digest:raise HTTPException(409,'Card ID already used for different content')
@@ -301,6 +401,9 @@ def create_app(settings=None,store=None,verify=None,broker=None,market=None):
         if action=='resume':
             unresolved=[item for item in store.recent('order_intents',100) if item.get('status') in ('unknown','submitting')]
             if unresolved:raise HTTPException(409,'Cannot resume while a broker order result is unresolved')
+        if hasattr(store,'update_control'):
+            store.update_control(action)
+            return {'status':action,'paper_only':True}
         current=store.get('system','control') or {'generation':0}
         current.update(entries_paused=action!='resume',close_all=action=='close-all',
             pause_reason='Owner command' if action!='resume' else '',generation=int(current.get('generation',0))+1,at=timestamp())
