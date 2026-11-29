@@ -20,3 +20,13 @@ def test_uncertain_order_and_close_all_are_always_critical():
         control={'close_all':True,'entries_paused':True},errors=[{'order_uncertain':True}],credentials_configured=True,now=NOW)
     critical={item['dedupe_key'] for item in result['incidents'] if item['severity']=='critical'}
     assert {'close-all-pending','order-uncertain'}<=critical
+
+
+def test_protocol_mismatch_is_critical():
+    result=evaluate_health(worker={'at':NOW.isoformat(),'status':'running','protocol_version':'old'},snapshot={'at':NOW.isoformat()},
+        control={},errors=[],credentials_configured=True,expected_protocol='new',now=NOW)
+    incident=next(item for item in result['incidents'] if item['dedupe_key']=='protocol-mismatch')
+    assert incident['severity']=='critical'
+    missing=evaluate_health(worker={'at':NOW.isoformat(),'status':'running'},snapshot={'at':NOW.isoformat()},
+        control={},errors=[],credentials_configured=True,expected_protocol='new',now=NOW)
+    assert any(item['dedupe_key']=='protocol-mismatch' for item in missing['incidents'])
