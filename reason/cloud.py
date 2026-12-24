@@ -17,6 +17,7 @@ from pydantic import Field, StrictInt, ValidationError
 from .engine import Decision, StrictModel, parse
 from .paper import AlpacaPaper, WorkerSettings, PRIMARY, BENCHMARKS, PROTOCOL_VERSION, market_evidence, PaperError
 from .incidents import evaluate_health
+from . import passkeys
 from .risk import analyze_targets
 
 ROOT=Path(__file__).resolve().parent.parent
@@ -142,6 +143,17 @@ class FirestoreStore:
             reservations.pop(intent_id,None);tx.set(ref,{'reservations':reservations,'at':datetime.now(timezone.utc)})
             return True
         return release(transaction)
+    def passkey_transaction(self, mutate):
+        from google.cloud import firestore
+        ref = self.client.collection("system").document("owner_passkey")
+        @firestore.transactional
+        def apply(tx):
+            state = ref.get(transaction=tx).to_dict() or {}
+            result = mutate(state)
+            tx.set(ref,state)
+            return result
+        return apply(self.client.transaction())
+
     def update_current(self, active):
         from google.cloud import firestore
         ref = self.client.collection("system").document("active_card")
@@ -207,13 +219,25 @@ class FirestoreStore:
 
 class GoogleVerifier:
     def __init__(self,project):self.project=project;self._app=None
-    def __call__(self,token):
+    def app(self):
         import firebase_admin
         from firebase_admin import auth
         if self._app is None:
             try:self._app=firebase_admin.get_app('reason-cloud')
             except ValueError:self._app=firebase_admin.initialize_app(options={'projectId':self.project},name='reason-cloud')
-        return auth.verify_id_token(token,app=self._app,check_revoked=True)
+        return self._app
+
+    def __call__(self,token):
+        from firebase_admin import auth
+        return auth.verify_id_token(token,app=self.app(),check_revoked=True)
+
+    def valid_passkey_owner(self, state):
+        from firebase_admin import auth
+        user = auth.get_user(state["uid"],app=self.app())
+        return (not user.disabled and user.email_verified and (user.email or "").lower()==state["email"]
+                and any(p.provider_id=="google.com" for p in user.provider_data)
+                and (user.tokens_valid_after_timestamp or 0) <= state.get("enrolled_at",0)*1000)
+
 
 class BrokerUnavailable(Exception):pass
 class PaperReader:
@@ -283,6 +307,7 @@ def create_app(settings=None,store=None,verify=None,broker=None,market=None):
         return response
     def owner(request:Request):
         header=request.headers.get('authorization','')
+        if not header and request.cookies.get(passkeys.COOKIE):return passkeys.session(request,store,cfg,verify)
         if not header.startswith('Bearer '):raise HTTPException(401,'Sign in with Google')
         try:claims=verify(header[7:])
         except Exception:raise HTTPException(401,'Google session expired or invalid') from None
@@ -291,6 +316,7 @@ def create_app(settings=None,store=None,verify=None,broker=None,market=None):
             raise HTTPException(403,'This REASON account is private')
         if cfg.owner_uid and claims.get('uid')!=cfg.owner_uid:raise HTTPException(403,'Owner UID does not match')
         return claims
+    passkeys.install(app,store,cfg,owner)
     @app.exception_handler(ValidationError)
     async def invalid(request,exc):return JSONResponse({'detail':[{'field':'.'.join(map(str,e['loc'])),'message':e['msg']} for e in exc.errors()]},422)
     @app.exception_handler(ValueError)

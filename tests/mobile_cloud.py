@@ -23,6 +23,8 @@ def route(r):
         """)
     if path=="api/config":
         return r.fulfill(json={"firebase":{}})
+    if path=="api/me" and "authorization" not in r.request.headers:
+        return r.fulfill(status=401,json={})
     if path.startswith("api/"):
         assert r.request.headers["authorization"]=="Bearer fixture"
         if path=="api/cards":

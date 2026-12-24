@@ -48,7 +48,7 @@ Do not use buying power as the budget. Validation counts retained long holdings,
 - IEX is one exchange rather than the consolidated market. Deterministic completed-bar calculations now exist, but their scheduled cloud refresher has not been deployed or integration-tested. Streaming, licensed social data, durable benchmark curves and push delivery remain future work.
 - Executable cards are regular-session only. Orders may remain unfilled; target weights are instructions, not guaranteed fills.
 - New/increased positions get bracket exits. Imported holdings remain inherited unless a later card changes them. Release 0.3 never invents exits for imported holdings.
-- Partial/final fills are reconciled from recent broker orders. Advanced cancel/replace and consolidated exit migration for retained imported quantities remain limited and need forward paper testing.
+- Partial/final fills are reconciled from Alpaca execution activities with a durable cursor. A partially filled REASON bracket is canceled through a restart-safe migration and the filled quantity receives a deterministic OCO only after cancel acknowledgement. This remains mock-verified only; controlled Alpaca paper testing is required before unattended use. Imported/manual quantities are never silently adopted into that exit plan.
 - Firestore leasing plus deterministic client IDs reduce duplicate risk; they cannot create mathematical exactly-once delivery across a broker boundary.
 - The worker VM is a single point of interruption. Broker-resident bracket legs continue at Alpaca, but unsubmitted conditional entries depend on the worker.
 

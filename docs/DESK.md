@@ -37,7 +37,30 @@ At 20 bp per side math lost 37.53% with a 44.67% drawdown. This is a single hist
 
 ## Release gates
 
-1. Inspect only project reason-512120. Record API traffic split, immutable API and worker digests, worker service identity, bound paper account identifier, existing heartbeat, pause state, positions, order intents and cost baseline. Check Firestore and worker costs before enabling anything. Reconcile draft PR 19 on partial fills before trading.
+1. Inspect only project reason-512120. Record API traffic split, immutable API and worker digests, worker service identity, bound paper account identifier, existing heartbeat, pause state, positions, order intents and cost baseline. Check Firestore and worker costs before enabling anything. PR 19 is integrated. Verify partial-fill and OCO behavior against an isolated broker simulator before trading.
 2. Keep https://reason.directlinemedical.app as the origin. No DNS move proposed. Confirm Firebase authorized domains include reason.directlinemedical.app and reason-512120.firebaseapp.com. Verify the Google client allows the production origin and https://reason-512120.firebaseapp.com/__/auth/handler for the current popup flow. Check hosting routes for /api/**, /cloud.js, /sw.js and /healthz against the intended revision. The public /healthz returned a Google 404 and /health returned HTML during review.
 3. Stage the immutable build without traffic, with isolated fixtures and execution disabled. Verify public config and anonymous 401. Owner tests sign-in directly on Safari and the installed PWA using secure handoff, then the inert fixture. Check sign-out, reconnect, expiry and stale UI. No credentials in chat. Run python -m pytest -q, python tests/smoke_http.py and python tests/mobile_cloud.py with Playwright Chromium installed.
 4. Require Mike's review, cost clearance, real Safari verification, Firestore concurrency tests and order reconciliation before rollout. Keep entries paused. Avoid simultaneous old and new workers. Roll back by pausing entries, reconciling outstanding broker orders and restoring recorded digests and traffic. Preserve Firestore history and protective exits. Never switch to a live endpoint.
+
+## Passkey setup and recovery
+
+On the production origin, sign in with the verified Google owner account, open Passkey settings and choose Set up passkey within five minutes. Approve the iPhone system prompt. Sign out and choose Sign in with passkey. iOS selects Face ID, Touch ID or the device passcode when available. REASON never receives that code. Use a fresh Google login to remove or replace the passkey. The single registered credential may sync through the device keychain. A new passkey login ends the old passkey session. The seven-day session uses a Secure, HttpOnly, SameSite Strict cookie and a server-side token digest. Google sessions are separate. See [Apple instructions](https://support.apple.com/en-euro/guide/iphone/iphf538ea8d0/ios).
+
+Before rollout verify Hosting forwards the __session cookie, Origin and X-Reason header to /api/** without caching, the API service account can read Firebase user status and transact on system/owner_passkey, and Firestore client access stays denied. Verify production CSP and Google recovery first. Challenges expire in 90 seconds, are consumed transactionally and limited to ten starts a minute per flow across this single-owner app. Check edge request limits and expected Firestore reads and writes, Firebase lookups and worker operating costs. No billing settings are changed. Test on actual Safari and the Home Screen PWA. Browser tests use a virtual authenticator and mocked Google identity. Run PYTHONPATH=. python tests/passkey_browser.py with Playwright installed. Never share device passcodes or login tokens.
+
+## Independent strategy comparison
+
+Run python -m reason.research DIRECTORY with Yahoo Finance chart JSON for each ticker named SYMBOL.json, interval 1d, covering 2017 through 2025. Example [SPY input](https://query1.finance.yahoo.com/v8/finance/chart/SPY?range=10y&interval=1d). Keep data outside the repository. The program computes dividend-adjusted daily returns including overnight moves, marking each portfolio at the close. Adjusted opens use that day's adjusted-close to raw-close factor. Reinvested distributions and integer adjusted units approximate actual share accounting. No live data is requested by the research module.
+
+Rules fixed before reading holdout results. Each split starts with $100k, 200 prior sessions of warmup, no borrowing, zero cash interest and next-open trades on the first session of each month. Charge 10 bp slippage and 1 bp fees on each side. Buy-and-hold benchmarks enter once. Trend holds SPY above its 200-day average, otherwise cash. Relative holds 75% in the best positive 63-session performer among six leveraged ETFs, otherwise cash. Volatility chooses TQQQ above QQQ's 100-day average or SQQQ otherwise, targeting 30% annual volatility from 20 QQQ daily returns scaled by three, capped at 85% allocation.
+
+| Rule | 2018–24 annualized | Worst drawdown | 2025 holdout return | Worst drawdown |
+| --- | ---: | ---: | ---: | ---: |
+| SPY | 13.64% | -33.70% | 16.89% | -18.72% |
+| DIA | 10.11% | -36.65% | 13.80% | -15.81% |
+| QQQ | 19.19% | -35.10% | 19.90% | -22.74% |
+| Trend | 6.33% | -26.08% | 10.66% | -10.01% |
+| Relative | -5.89% | -59.59% | -8.93% | -46.16% |
+| Volatility | 6.87% | -43.36% | 37.71% | -22.44% |
+
+Both periods are historical. The holdout has only 250 sessions and three strategies were compared. Volatility lagged SPY substantially during development and had deeper drawdowns in both samples. These rules have no live execution path. Market impact, missed fills, order-level stops, taxes, and operational outages remain unmodeled. Validate independently before considering a future paper trial.
