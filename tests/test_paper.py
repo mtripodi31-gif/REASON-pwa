@@ -203,3 +203,49 @@ def test_partial_fill_is_recorded_idempotently_then_final_fill_is_distinct():
     order.update(status='filled',filled_qty='3',filled_avg_price='101')
     worker.tick();fills=[v for (c,k),v in store.data.items() if c=='fills']
     assert len(fills)==2 and any(not f['partial'] for f in fills)
+
+
+def test_math_precedence_expiry_and_restart(monkeypatch):
+    from reason import momentum
+    monkeypatch.setenv("REASON_MOMENTUM","1")
+    store,broker=Store(),Broker()
+    broker.asset=lambda s: {"status":"active","tradable":True,"class":"us_equity"}
+    broker.clock=lambda: {"is_open":True}
+    monkeypatch.setattr(momentum,"signal",lambda b,n:(n.astimezone(momentum.ZoneInfo("America/New_York")).date().isoformat(),"UPRO",{}))
+    worker=ExecutionWorker(store,broker)
+    activate(store,card([]))
+    assert worker.tick()["status"]=="evaluated" and not broker.submitted
+    activate(store,card([],datetime.now(timezone.utc)-timedelta(seconds=1)))
+    assert worker.tick()["status"]=="expired"
+    broker.clock=lambda: {"is_open":False}
+    assert worker.tick()["status"]=="idle"
+    broker.clock=lambda: {"is_open":True}
+    assert worker.tick()["status"]=="math-submitted"
+    assert broker.submitted[0]["time_in_force"]=="gtc"
+    assert ExecutionWorker(store,broker).tick()["status"]=="already-attempted"
+    broker.positions=[{"symbol":"UPRO","qty":"3"}]
+    assert worker.tick()["status"]=="hold"
+    assert len(broker.submitted)==1
+
+
+def test_signal_both_directions_and_cash():
+    from reason.momentum import PAIRS, select
+    series={s:[100]*21 for s in PAIRS}
+    assert select(series) is None
+    series["QQQ"][-1]=103
+    assert select(series)=="TQQQ"
+    series["DIA"][-1]=95
+    assert select(series)=="SDOW"
+    series["SPY"].pop()
+    with pytest.raises(ValueError):
+        select(series)
+
+
+def test_disconnect_after_post_freezes_entries():
+    store,broker=Store(),Broker()
+    activate(store,card([decision()]))
+    def offline(order):
+        raise TimeoutError("network lost")
+    broker.submit=offline
+    ExecutionWorker(store,broker).tick()
+    assert store.get("system","control")["entries_paused"]

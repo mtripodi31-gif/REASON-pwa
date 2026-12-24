@@ -204,3 +204,28 @@ def test_google_popup_dependencies_allowed_without_opening_private_api(setup):
     assert "'unsafe-inline'" not in directives['script-src']
     assert "'unsafe-eval'" not in directives['script-src']
     assert client.get('/api/status').status_code==401
+
+
+def test_compact_read_and_nontrading_fixture():
+    cfg=Settings('reason-512120','owner@example.com','public','app',alpaca_account='paper-account')
+    store=AtomicStore()
+    def verify(token):
+        return dict(email='owner@example.com',email_verified=True,firebase={'sign_in_provider':'google.com'})
+    with TestClient(create_app(cfg,store,verify,Broker(),Market())) as c:
+        fixture=dict(schema_version='reason.test.v1',mode='paper',action='validate')
+        assert c.post('/api/cards',json=fixture).status_code==401
+        assert c.post('/api/cards',json=fixture,headers=AUTH).json()['status']=='test_only'
+        assert store.data=={}
+        now=datetime.now(timezone.utc)
+        read=dict(schema_version='reason.read.v1',mode='paper',card_id='read-1',symbol='TQQQ',weight_pct=50,
+                  generated_at=now.isoformat(),expires_at=(now+timedelta(hours=1)).isoformat(),assessment='Fixture')
+        def submit(**changes):
+            return c.post('/api/cards',json={**read,**changes},headers=AUTH)
+        assert submit(mode='live').status_code==422
+        assert submit(weight_pct=76).status_code==422
+        assert submit(generated_at=(now-timedelta(hours=1)).isoformat()).status_code==422
+        assert submit().json()['status']=='active'
+        assert submit().json()['status']=='duplicate'
+        assert submit(weight_pct=40).status_code==409
+        assert store.atomic_calls==1
+        assert submit(symbol='HOLD',weight_pct=0,card_id='read-2').json()['status']=='active_no_change'

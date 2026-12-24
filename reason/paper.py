@@ -1,7 +1,6 @@
 """Deterministic Alpaca PAPER execution worker.
 
-This module never selects trades and never calls a model. It only executes a
-validated, durable Trade Card from Firestore against the configured paper
+Owner cards take precedence over optional deterministic momentum on the paper
 account. Live-money hosts and credentials are intentionally unsupported.
 """
 from __future__ import annotations
@@ -20,6 +19,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 
 from .engine import parse
+from . import momentum
 
 log = logging.getLogger("reason.paper")
 PRIMARY = ("TQQQ", "SQQQ", "UPRO", "SPXU", "UDOW", "SDOW")
@@ -326,6 +326,10 @@ class ExecutionWorker:
                 continue
             if entries_only and self._order_role(order)!="entry":
                 continue
+            if entries_only and float(order.get("filled_qty") or 0):
+                if hasattr(self.store,"pause_entries"):
+                    self.store.pause_entries("Partial fill requires reconciliation")
+                raise PaperError("Partial fill requires protective exit reconciliation")
             self._fence()
             self.broker.cancel(order["id"])
             self.event("cancel", f"Canceled REASON order for {order.get('symbol')}", order_id=order["id"])
@@ -364,9 +368,17 @@ class ExecutionWorker:
         # The reservation transaction and intent write can take time. Fence again
         # at the last possible point before the external side effect.
         self._fence()
+        if role == "entry":
+            control = self.store.get("system","control") or {}
+            if control.get("entries_paused", True) or control.get("close_all") or control.get("generation",0) != self._generation:
+                intent.update(status="superseded")
+                self.store.put("order_intents", intent_id, intent)
+                if hasattr(self.store, "release_cash_reservation"):
+                    self.store.release_cash_reservation(intent_id)
+                return None
         try:
             order = self.broker.submit(payload)
-        except SubmissionUnknown as exc:
+        except (SubmissionUnknown, TimeoutError, ConnectionError) as exc:
             intent.update(status="unknown", error=str(exc), updated_at=stamp())
             self.store.put("order_intents", intent_id, intent)
             self._record_error(str(exc), uncertain=True, client_order_id=intent_id, card_id=card_id)
@@ -405,6 +417,54 @@ class ExecutionWorker:
             self._submit(payload, "close-all", "close")
         self.event("control", "Close-all reconciliation submitted")
 
+    def _save_card(self, active):
+        if hasattr(self.store, "update_current"):
+            self.store.update_current(active)
+        else:
+            self.store.put("system","active_card",active)
+
+    def _fallback(self, account, positions, orders, control, now):
+        if control.get("entries_paused", True) or not self.broker.settings.execution_enabled:
+            return {"status": "paused"}
+        if positions or orders:
+            return {"status": "hold"}
+        if now.timestamp() >= getattr(self, "_next_signal", 0):
+            self._signal = None
+            self._next_signal = now.timestamp() + 300
+            self._signal = momentum.signal(self.broker, now)
+        if not self._signal:
+            return {"status": "missing-data"}
+        day, symbol, returns = self._signal
+        if day != now.astimezone(momentum.ZoneInfo("America/New_York")).date().isoformat():
+            return {"status": "stale"}
+        if not symbol:
+            return {"status": "cash"}
+        cid = client_order_id("math-"+day, symbol, "buy", "entry")
+        if self.store.get("order_intents", cid):
+            return {"status": "already-attempted"}
+        asset = self.broker.asset(symbol)
+        if asset.get("class") != "us_equity" or asset.get("status") != "active" or not asset.get("tradable"):
+            return {"status": "ineligible"}
+        item, = market_evidence(self.broker, [symbol])
+        quote = item["latest_quote"]
+        ask = latest_price({"latest_quote":quote}, 30)
+        bid = float(quote["bp"])
+        if not math.isfinite(ask+bid) or ask/bid > 1.003:
+            return {"status": "illiquid"}
+        limit = float(_price(ask * 1.002))
+        cash = float(account["cash"])
+        qty = math.floor(min(cash, momentum.WEIGHT * float(account["equity"])) / limit)
+        if qty < 1:
+            return {"status": "cash"}
+        payload = dict(symbol=symbol, qty=str(qty), side="buy", type="limit",
+                       limit_price=_price(limit), time_in_force="gtc", extended_hours=False,
+                       client_order_id=cid, position_intent="buy_to_open", order_class="bracket",
+                       stop_loss={"stop_price":_price(ask * momentum.STOP)},
+                       take_profit={"limit_price":_price(ask * momentum.TAKE)})
+        self.event("math", "20-session momentum", symbol=symbol, returns=returns)
+        result = self._submit(payload, "math-"+day, "entry", qty*limit, cash)
+        return {"status": "math-submitted" if result else "blocked"}
+
     def tick(self):
         if hasattr(self.store, "claim_lease"):
             lease=self.store.claim_lease(self.owner,45)
@@ -419,7 +479,7 @@ class ExecutionWorker:
         try:
             account, positions, orders = self.broker.snapshot()
             market_open=bool(self.broker.clock().get("is_open")) if hasattr(self.broker,"clock") else True
-            heartbeat.update(market_open=market_open,at=stamp())
+            heartbeat.update(momentum_enabled=os.environ.get("REASON_MOMENTUM")=="1",market_open=market_open,at=stamp())
             self.store.put("system","worker",heartbeat)
             if hasattr(self.store,"release_cash_reservation"):
                 for order in orders:
@@ -442,7 +502,23 @@ class ExecutionWorker:
                 self.store.put("system", "control", control)
                 return {"status": "close-all-pending"}
             active = self.store.get("system", "active_card")
-            if not active:
+            self._generation = control.get("generation", 0)
+            enabled = os.environ.get("REASON_MOMENTUM") == "1"
+            if not active or active.get("status") == "expired":
+                for order in orders:
+                    cid = order.get("client_order_id") or ""
+                    if not cid.startswith("reason-") or self._order_role(order) != "entry":
+                        continue
+                    intent = self.store.get("order_intents", cid) or {}
+                    if str(intent.get("card_id","")).startswith("math-") and (
+                        not enabled or control.get("entries_paused", True) or not market_open or
+                        intent["card_id"] != "math-"+datetime.now(momentum.ZoneInfo("America/New_York")).date().isoformat()):
+                        if float(order.get("filled_qty") or 0):
+                            raise PaperError("Partial entry requires protective exit reconciliation")
+                        self._fence()
+                        self.broker.cancel(order["id"])
+                if enabled and market_open:
+                    return self._fallback(account, positions, orders, control, datetime.now(timezone.utc))
                 return {"status": "idle"}
             card = active["card"]
             current = datetime.now(timezone.utc)
@@ -450,9 +526,11 @@ class ExecutionWorker:
             if expired:
                 self._cancel_reason_orders(orders, entries_only=True)
                 active.update(status="expired", updated_at=stamp())
-                self.store.put("system", "active_card", active)
+                self._save_card(active)
                 self.event("expiry", f"Trade Card {card['card_id']} expired; exits remain at Alpaca", card_id=card["card_id"])
                 return {"status": "expired"}
+            if control.get("entries_paused",True):
+                self._cancel_reason_orders(orders, entries_only=True)
             desired_entry_ids={client_order_id(card["card_id"],d["symbol"],"buy","entry") for d in card["decisions"]}
             obsolete_all=[o for o in orders if self._order_role(o)=="entry"
                       and str(o.get("client_order_id") or "").startswith("reason-")
@@ -468,7 +546,7 @@ class ExecutionWorker:
                     self.store.put("system","control",blocked_control)
                 active.update(status="replacement_blocked",updated_at=stamp(),
                     results=[{"symbol":o.get("symbol"),"status":"partial-fill-reconciliation-required","order_id":o.get("id")} for o in partial_obsolete])
-                self.store.put("system","active_card",active);self._record_error(message)
+                self._save_card(active);self._record_error(message)
                 return {"status":"replacement-blocked","results":active["results"]}
             obsolete=[o for o in obsolete_all if float(o.get("filled_qty") or 0)==0]
             if obsolete:
@@ -477,7 +555,7 @@ class ExecutionWorker:
                     self.event("replacement_cancel",f"Canceled obsolete entry for {order.get('symbol')}",order_id=order["id"],card_id=card["card_id"])
                 active.update(status="replacement_canceling",updated_at=stamp(),
                     results=[{"symbol":o.get("symbol"),"status":"waiting-for-cancel","order_id":o.get("id")} for o in obsolete])
-                self.store.put("system","active_card",active)
+                self._save_card(active)
                 return {"status":"replacement-canceling","results":active["results"]}
             position_map = {p["symbol"]: int(float(p["qty"])) for p in positions}
             evidence = market_evidence(self.broker, [d["symbol"] for d in card["decisions"]])
@@ -504,6 +582,11 @@ class ExecutionWorker:
                     continue
                 try:
                     ref = latest_price(item, 120)
+                    quote = item["latest_quote"]
+                    ask = latest_price({"latest_quote":quote}, 60)
+                    bid = float(quote.get("bp") or 0)
+                    if not 0 < bid <= ask <= bid * 1.005:
+                        raise PaperError("Missing or wide quote")
                 except PaperError as exc:
                     results.append({"symbol": symbol, "status": "blocked", "reason": str(exc)})
                     continue
@@ -552,7 +635,10 @@ class ExecutionWorker:
                         results.append({"symbol": symbol, "status": "blocked", "reason": "insufficient unreserved broker cash"})
                         continue
                     exits = decision.get("exits")
-                    payload.update(order_class="bracket", take_profit={"limit_price": _price(float(exits["take"]))},
+                    if not exits or not float(exits["stop"]) < bid <= ask < float(exits["take"]):
+                        results.append({"symbol":symbol,"status":"blocked","reason":"outside bracket"})
+                        continue
+                    payload.update(time_in_force="gtc", order_class="bracket", take_profit={"limit_price": _price(float(exits["take"]))},
                                    stop_loss={"stop_price": _price(float(exits["stop"]))})
                 order = self._submit(payload,card["card_id"],role,
                     reserve_amount=required if not risk_reducing and side=="buy" else 0.0,
@@ -561,7 +647,7 @@ class ExecutionWorker:
                     available_cash -= abs(delta) * limit
                 results.append({"symbol": symbol, "status": "submitted" if order else "failed", "client_order_id": cid})
             active.update(status="active", last_evaluated_at=stamp(), results=results)
-            self.store.put("system", "active_card", active)
+            self._save_card(active)
             self.store.put("system", "paper_snapshot", {
                 "at": stamp(), "account": account, "positions": positions, "orders": orders,
                 "revision": active.get("revision", ""), "changing_during_read": False})

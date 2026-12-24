@@ -40,6 +40,17 @@ class Settings:
             raise RuntimeError('Configure GOOGLE_CLOUD_PROJECT, REASON_OWNER_EMAIL, FIREBASE_WEB_API_KEY and FIREBASE_WEB_APP_ID')
         return cls(**fields)
 
+class MarketRead(StrictModel):
+    schema_version: Literal["reason.read.v1"]
+    mode: Literal["paper"]
+    card_id: str = Field(pattern=r"^read-[a-zA-Z0-9_-]{1,64}$")
+    generated_at: str
+    expires_at: str
+    symbol: Literal["TQQQ","SQQQ","UPRO","SPXU","UDOW","SDOW","HOLD"]
+    weight_pct: StrictInt = Field(ge=0, le=75)
+    assessment: str = Field(min_length=1, max_length=1800)
+
+
 class Draft(StrictModel):
     schema_version: Literal['reason.trade-card.v1']
     card_id: str = Field(pattern=r'^[a-zA-Z0-9_-]{1,80}$')
@@ -131,6 +142,17 @@ class FirestoreStore:
             reservations.pop(intent_id,None);tx.set(ref,{'reservations':reservations,'at':datetime.now(timezone.utc)})
             return True
         return release(transaction)
+    def update_current(self, active):
+        from google.cloud import firestore
+        ref = self.client.collection("system").document("active_card")
+
+        @firestore.transactional
+        def save(tx):
+            current = ref.get(transaction=tx).to_dict() or {}
+            if current.get("digest") == active["digest"]:
+                tx.set(ref, active)
+        save(self.client.transaction())
+
     def activate_card(self,card_id,record):
         """Create/activate a card and preserve control state in one transaction."""
         from google.cloud import firestore
@@ -223,7 +245,7 @@ class PaperReader:
         # Read-only snapshots are not atomic broker transactions. Block packet generation
         # if account changes during retrieval, rather than claiming executable freshness.
         changing=any(before.get(k)!=after.get(k) for k in ('cash','buying_power','equity'))
-        selected={k:after.get(k) for k in ('id','status','currency','cash','equity','buying_power','portfolio_value','trading_blocked','account_blocked')}
+        selected={k:after.get(k) for k in ('id','status','currency','cash','equity','buying_power','last_equity','portfolio_value','trading_blocked','account_blocked')}
         selected_positions=[{k:p.get(k) for k in ('symbol','qty','avg_entry_price','market_value','current_price','unrealized_pl','side')} for p in positions]
         selected_orders=[{k:o.get(k) for k in ('id','client_order_id','symbol','qty','filled_qty','side','type','limit_price','status','submitted_at')} for o in orders]
         # Stable order/position sorting makes hashes independent of response ordering.
@@ -331,7 +353,50 @@ def create_app(settings=None,store=None,verify=None,broker=None,market=None):
     async def draft(request:Request,claims=Depends(owner)):
         try:raw=await request.json()
         except Exception:raise HTTPException(422,'Paste a JSON object')
+        original = None
+        if raw == {"schema_version":"reason.test.v1","mode":"paper","action":"validate"}:
+            return {"status":"test_only","paper_only":True}
+        if isinstance(raw,dict) and raw.get("schema_version") == "reason.read.v1":
+            read = MarketRead.model_validate(raw)
+            original = read.model_dump()
+            existing = store.get("cards",read.card_id)
+            if existing:
+                if existing.get("market_read") != original:
+                    raise HTTPException(409,"Card ID already used")
+                return {"status":"duplicate","paper_only":True}
+            now = datetime.now(timezone.utc)
+            issued, expiry = parse(read.generated_at), parse(read.expires_at)
+            if not issued <= now < min(issued+timedelta(minutes=15),expiry) or expiry > issued+timedelta(hours=96):
+                raise HTTPException(422,"Use a fresh read (15 minutes) with explicit expiry within 96 hours")
+            if (read.symbol == "HOLD") != (read.weight_pct == 0):
+                raise HTTPException(422,"HOLD requires zero weight. ETF entries require positive weight.")
+            packet_data = packet(claims)
+            decisions = []
+            if read.symbol != "HOLD":
+                if packet_data["positions"] or packet_data["pending_orders"]:
+                    raise HTTPException(409,"Existing exposure or orders. Copy the account packet for a portfolio-aware card.")
+                evidence = next((x for x in packet_data["evidence"] if x["symbol"] == read.symbol),None)
+                if not evidence:
+                    raise HTTPException(409,"Missing ETF evidence")
+                quote = evidence["latest_quote"]
+                price = float(quote.get("ap") or 0)
+                bid = float(quote.get("bp") or 0)
+                if not 0 < bid <= price <= bid*1.003 or not quote.get("t") or not -30 <= (datetime.now(timezone.utc)-parse(quote["t"])).total_seconds() <= 60:
+                    raise HTTPException(409,"Wait for a fresh, narrow regular-session quote")
+                decisions.append(dict(symbol=read.symbol,target_weight=read.weight_pct/100,
+                    entry={"kind":"immediate"}, exits={"stop":round(price*.94,2),"take":round(price*1.12,2)},
+                    evidence_ids=[evidence["id"]],advantage=read.assessment,
+                    contrary="External market read lacks portfolio context. Gaps may exceed stops.",
+                    invalidation="6% stop from activation ask",horizon="Until broker bracket exit"))
+            raw = dict(schema_version="reason.trade-card.v1",mode="paper",card_id=read.card_id,
+                       account_id=packet_data["account_id"],packet_id=packet_data["packet_id"],
+                       revision=packet_data["revision"],generated_at=read.generated_at,
+                       activate_before=min(expiry,issued+timedelta(minutes=15)).isoformat(),
+                       expires_at=read.expires_at,sessions=["regular"],assessment=read.assessment,
+                       concentration_reason="External market read, single ETF or hold",decisions=decisions)
         card=Draft.model_validate(raw).model_dump()
+        if card["card_id"].startswith("math-"):
+            raise HTTPException(422,"Reserved card ID")
         if card['account_id']!=cfg.alpaca_account:raise HTTPException(409,'Card does not match configured paper account')
         pkt=store.get('packets',card['packet_id'])
         if not pkt or pkt['revision']!=card['revision']:raise HTTPException(409,'Unknown or mismatched packet')
@@ -378,6 +443,7 @@ def create_app(settings=None,store=None,verify=None,broker=None,market=None):
         risk=analyze_targets(targets,equity=equity)
         if risk['blocks']:raise HTTPException(422,{'message':'Risk validation blocked card','violations':risk['blocks']})
         record=dict(at=timestamp(),status=status,digest=digest,card=card,revision=card['revision'],risk=risk)
+        if original:record['market_read']=original
         if hasattr(store,'activate_card'):
             activated=store.activate_card(card['card_id'],record)
             if activated=='conflict':raise HTTPException(409,'Card ID already used for different content')
