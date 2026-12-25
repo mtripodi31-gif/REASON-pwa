@@ -15,31 +15,11 @@ Project: `reason-512120` • Region: `us-central1` • Owner: `tripodi@directlin
 - Records recent REASON fills, worker events, sanitized errors and order uncertainty for copyable diagnostics.
 - Makes no scheduled or automatic paid AI calls. **Ask AI remains disconnected and costs nothing.**
 
-Live-money endpoints, live credentials, options and crypto are absent. The API cannot submit an order itself; only the worker identity can read the paper secrets and run the execution module.
+Live-money endpoints, live credentials, options and crypto are absent. The API cannot submit an order itself; verify the API and worker secret permissions separately before release.
 
-## Deploy from Cloud Shell
+## Offline acceptance
 
-After the PR is merged:
-
-```bash
-cd ~/REASON-pwa
-git pull --ff-only origin main
-bash deploy/paper-execution.sh
-```
-
-If the local account binding is missing, first run:
-
-```bash
-bash deploy/connect-paper.sh
-```
-
-The execution script asks you to type `STOPPED` after confirming the old Mac REASON process cannot restart. Two programs controlling the same paper account would make order attribution and reconciliation unreliable.
-
-The script builds one versioned image, updates the request-billed Cloud Run API, creates a least-privilege `reason-worker` identity, and creates or updates `reason-worker-1`, an e2-small Container-Optimized OS VM. The worker VM uses an ephemeral external address for outbound Alpaca/Google access and no REASON-created inbound firewall rule. Expected baseline remains roughly $20–30/month before optional paid data or owner-triggered AI.
-
-## First controlled lifecycle
-
-After deployment, open the PWA and verify **Worker running**. Refresh the account and copy a fresh packet. For the first executable test, use a small paper target in one liquid symbol with a valid stop and take-profit. Paste the JSON and tap **Validate & activate paper card**. Confirm in REASON and Alpaca that exactly one deterministic `reason-...` order exists and that its bracket legs appear. Then test Pause and confirm it blocks new exposure without canceling broker-held exits.
+Run `bash deploy/fixture-smoke.sh` after installing development dependencies. It uses an in-memory API, simulated next-session clock, existing holding and protective exit. No broker connectivity, Firebase identity, Firestore, hosting, worker provision or deployment is involved. Use [the release checklist](docs/PRODUCTION_CHECKLIST.md) before considering any live action. Cost and current deployment require authorized inspection.
 
 Do not use buying power as the budget. Validation counts retained long holdings, pending limit buys and targets against equity. Inherited shorts should be transitioned to zero explicitly; REASON does not treat their proceeds as free long-only cash.
 
@@ -63,13 +43,7 @@ gcloud compute instances get-serial-port-output reason-worker-1 \
   --port=1 | tail -n 120
 ```
 
-Restart only the worker VM:
-
-```bash
-gcloud compute instances reset reason-worker-1 \
-  --project=reason-512120 \
-  --zone=us-central1-a
-```
+Do not reset a worker during diagnosis. Follow [rollback](docs/ROLLBACK.md) and reconcile any open orders first.
 
 An `ORDER UNCERTAIN` error automatically pauses new entries. Check Alpaca using the displayed client order ID before resuming. Never create a replacement manually until the original ID is reconciled.
 
@@ -81,7 +55,8 @@ python3 -m venv .venv
 .venv/bin/python -m pytest -q
 .venv/bin/python tests/smoke_http.py
 node --input-type=module --check < cloud-web/cloud.js
-bash -n deploy/cloud-foundation.sh deploy/connect-paper.sh deploy/paper-execution.sh
+for file in deploy/*.sh; do bash -n "$file" || exit 1; done
+bash deploy/fixture-smoke.sh
 ```
 
 Local tests use injected identity, storage, market and broker fakes. They never touch Alpaca, Google Cloud or Direct Line. Real paper-order behavior must be verified with the controlled lifecycle after deployment.

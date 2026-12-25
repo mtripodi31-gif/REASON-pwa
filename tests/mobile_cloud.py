@@ -27,6 +27,8 @@ def route(r):
         return r.fulfill(status=401,json={})
     if path.startswith("api/"):
         assert r.request.headers["authorization"]=="Bearer fixture"
+        if path=="api/packet":
+            return r.fulfill(json={"packet_id":"fixture-overnight","pending_orders":[{"side":"sell"}]})
         if path=="api/cards":
             assert r.request.post_data_json==fixture
             return r.fulfill(json={"status":"test_only"})
@@ -50,6 +52,17 @@ with sync_playwright() as pw:
     page.goto("https://reason.test/")
     page.get_by_text("Ready to sign in").wait_for()
     page.locator("#signin").tap()
+    page.evaluate("""() => {
+      Object.defineProperty(navigator,'clipboard',{value:{
+        async write(items){
+          const blob=await items[0].getType('text/plain');
+          window.fixturePacket=JSON.parse(await blob.text())
+        }
+      }})
+    }""")
+    page.locator("#packet").tap()
+    page.get_by_text("Private packet copied").wait_for()
+    assert page.evaluate("window.fixturePacket.packet_id")=="fixture-overnight"
     page.locator("#card-input").fill(json.dumps(fixture))
     page.locator("#save").tap()
     page.get_by_text("Test passed. No changes.").wait_for()

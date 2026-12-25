@@ -8,7 +8,7 @@ import sys
 from .momentum import PAIRS
 
 UNIVERSE = tuple(PAIRS) + tuple(x for pair in PAIRS.values() for x in pair)
-RULES = ("SPY", "DIA", "QQQ", "trend", "relative", "volatility")
+RULES = ("SPY", "DIA", "QQQ", "trend", "relative", "volatility", "matched_long")
 
 
 def read(root):
@@ -42,11 +42,11 @@ def target(rule,history):
     if rule=="relative":
         strength,symbol=max((history[s][-1]/history[s][-64]-1,s) for s in UNIVERSE[3:])
         return (symbol,.75) if strength>0 else (None,0.)
-    if rule=="volatility":
+    if rule in ("volatility","matched_long"):
         q=history["QQQ"]
         r=[b/a-1 for a,b in zip(q[-21:-1],q[-20:])]
         vol=stdev(r)*math.sqrt(252)
-        symbol="TQQQ" if q[-1]>sum(q[-100:])/100 else "SQQQ"
+        symbol="TQQQ" if rule=="matched_long" or q[-1]>sum(q[-100:])/100 else "SQQQ"
         return symbol,min(.85,.30/(3*max(vol,.01)))
     raise ValueError(rule)
 

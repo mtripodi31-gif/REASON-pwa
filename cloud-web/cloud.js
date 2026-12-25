@@ -43,7 +43,21 @@ document.addEventListener('visibilitychange',()=>{if(!document.hidden&&user&&nav
 $('#check-now').onclick=()=>action($('#check-now'),async()=>{await load()});
 async function action(button,fn){button.disabled=true;button.setAttribute('aria-busy','true');try{await fn()}catch(e){toast(e.message)}finally{button.removeAttribute('aria-busy');button.disabled=!navigator.onLine}}
 $('#refresh').onclick=()=>action($('#refresh'),async()=>{await api('refresh',{});await load()});
-$('#packet').onclick=()=>action($('#packet'),async()=>{await copy(await api('packet',{}));await load()});
+$('#packet').onclick=()=>action($('#packet'),async()=>{
+  // Start the clipboard write during the tap, before Safari expires user activation.
+  const packet=api('packet',{});
+  if(window.ClipboardItem && navigator.clipboard?.write){
+    const contents=packet.then(p=>new Blob([JSON.stringify(p)],{type:'text/plain'}));
+    try{
+      const item=new ClipboardItem({'text/plain':contents});
+      await Promise.all([contents,navigator.clipboard.write([item])]);
+      toast('Private packet copied')
+    }catch{
+      await contents;
+      await copy(await packet)
+    }
+  }else await copy(await packet)
+});
 $('#save').onclick=()=>action($('#save'),async()=>{try{const r=await api('cards',JSON.parse($('#card-input').value));text('#result',r.status==='test_only'?'Test passed. No changes.':r.status.startsWith('duplicate')?'This exact card was already received.':'Card '+r.status+'. The paper worker will reconcile it.');await load()}catch(e){text('#result',e.message)}});
 
 $('#pause').onclick=()=>action($('#pause'),async()=>{await api('control/pause',{});await load()});

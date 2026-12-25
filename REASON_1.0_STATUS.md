@@ -19,7 +19,7 @@ This branch is a meaningful 1.0 foundation, **not production-ready and not yet p
 - Trade Card activation preserves owner/risk/uncertainty pauses. Resume is blocked while an order intent is unresolved.
 - Firestore activation/control updates are transactional. Worker writes carry a renewable lease generation, recheck fencing immediately before broker writes, and reserve entry cash durably until Alpaca exposes the order.
 - API and worker publish an explicit protocol/build identity; mismatches become critical incidents. Deployment scripts use commit tags resolved to immutable image digests.
-- Cloud Run scripts deploy a tagged no-traffic candidate, verify its public health/protocol response, then promote the exact revision and print the prior-revision rollback command.
+- The former rollout scripts now validate an offline review plan only. Public health cannot authorize promotion.
 - Replacement cards cancel obsolete unfilled entry orders and wait for broker disappearance before submitting.
 - Because Alpaca holds bracket exits until the entry is completely filled, a partial bracket entry pauses new exposure, durably records a migration, cancels the remaining parent, waits for broker acknowledgement, and submits a deterministic OCO for the filled shares. Restart recovery retries the cancel safely, discovers terminal partials, and never reports protection restored until the OCO is visible in the broker snapshot. Lost protection fails closed.
 - Close-all remains pending until a later broker snapshot verifies flat instead of claiming completion at submission.
@@ -40,7 +40,7 @@ This branch is a meaningful 1.0 foundation, **not production-ready and not yet p
 2. Validate bracket/OCO partial-fill migration and visibility timing against controlled Alpaca paper orders; do not infer success from mocks.
 3. Complete protective-exit resizing for later position reductions and unexpected OCO cancellation/rejection recovery.
 4. Close-all cancellation acknowledgement, fractional-position contract validation and verified-flat integration test.
-5. Exercise the no-traffic/candidate promotion and rollback against the actual Google project.
+5. Review the production checklist and rehearse rollback with fixtures before seeking live approvals.
 6. Gated deployed lifecycle against the dedicated Alpaca paper account.
 
 ## Verification

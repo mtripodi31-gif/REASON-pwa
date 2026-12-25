@@ -10,3 +10,12 @@ def test_monthly_decision_excludes_same_day_close():
     rows,dd,fills=run(data,"2020","2021","trend")
     assert fills==1 and rows[0][1]<-.49 and dd<-.49
     assert rows[0][2]>0
+
+
+def test_matched_long_keeps_gross_target_in_both_regimes():
+    from reason.research import target
+    for direction in (1,-1):
+        history={"QQQ":[200+direction*i for i in range(100)]}
+        symbol,weight=target("volatility",history)
+        assert symbol==("TQQQ" if direction==1 else "SQQQ")
+        assert target("matched_long",history)==("TQQQ",weight)

@@ -64,3 +64,22 @@ Rules fixed before reading holdout results. Each split starts with $100k, 200 pr
 | Volatility | 6.87% | -43.36% | 37.71% | -22.44% |
 
 Both periods are historical. The holdout has only 250 sessions and three strategies were compared. Volatility lagged SPY substantially during development and had deeper drawdowns in both samples. These rules have no live execution path. Market impact, missed fills, order-level stops, taxes, and operational outages remain unmodeled. Validate independently before considering a future paper trial.
+
+## Overnight holding or working exit
+
+A positive compact read is rejected when any position or open order exists. For account-aware analysis sign in, tap **Copy private account packet** once under Strategy and paste into the trusted Chad chat. If clipboard permission fails, the text is selected in the card field for manual copy. The packet includes sensitive paper account data. Ask:
+
+> Chad, give me the REASON market read using this private packet. Review overnight holdings and working protective orders first. Return one reason.trade-card.v1 JSON object using the supplied schema, account_id, packet_id, revision and relevant evidence IDs. Preserve existing protection and omit unchanged holdings. Use an empty decisions array if no change is justified.
+
+Replace the card field with only the returned JSON and tap **Validate & activate paper card** once. Use a fresh packet within 15 minutes and before the activation deadline. Recopy if the account revision changes. HOLD supersedes pending strategy instructions and may cancel obsolete unfilled entries. It leaves holdings and protective exits in place. Never use a close-all action to make a compact read fit.
+
+## Additional exposure comparison
+
+After the initial holdout was seen, we added a diagnostic comparator called matched_long. It always uses TQQQ with the same monthly target weight as the volatility rule, including the 85% cap. It matches target gross leveraged exposure at rebalance. Direction, realized exposure between rebalances and turnover can differ. No parameters were refitted. This is a retrospective comparison on the same adjusted history, costs and dates. It is excluded from execution.
+
+| Rule | 2018–24 annualized | Worst drawdown | 2025 return | Worst drawdown |
+| --- | ---: | ---: | ---: | ---: |
+| Matched long | 22.57% | -40.31% | 21.33% | -30.13% |
+| Volatility | 6.87% | -43.36% | 37.71% | -22.44% |
+
+The directional switch trailed the matched long comparator over the longer period. The single 2025 result does not establish a durable advantage.
