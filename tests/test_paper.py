@@ -376,3 +376,26 @@ def test_fill_during_cancellation(filled,expected):
         assert broker.submitted[-1]["qty"]=="4"
     else:
         assert len(broker.submitted)==1
+
+
+@pytest.mark.parametrize("hold", [False, True], ids=["idle", "hold"])
+def test_snapshot_advances_without_orders(monkeypatch, hold):
+    monkeypatch.setenv("REASON_MOMENTUM", "0")
+    store, broker = Store(), Broker()
+    if hold:
+        activate(store, card([]))
+    worker = ExecutionWorker(store, broker, "worker")
+    start = datetime.now(timezone.utc)
+    for seconds, shares in [(0, "8"), (10, "7")]:
+        observed = (start + timedelta(seconds=seconds)).isoformat()
+        monkeypatch.setattr("reason.paper.stamp", lambda: observed)
+        broker.positions = [{"symbol": "TQQQ", "qty": shares}]
+        result = worker.tick()
+        assert result["status"] == ("evaluated" if hold else "idle")
+        saved = store.get("system", "paper_snapshot")
+        assert saved["at"] == observed
+        assert saved["positions"] == broker.positions
+        assert saved["account"]["id"] == "paper"
+        assert saved["orders"] == []
+        assert not broker.submitted and not broker.canceled
+        assert not any(collection == "order_intents" for collection, _ in store.data)
