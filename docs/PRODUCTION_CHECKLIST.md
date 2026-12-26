@@ -16,3 +16,17 @@ The production bootstrap, account connection and Firebase configuration helpers 
 ## Offline plan schema
 
 Keep the JSON outside the checkout. Use project `reason-512120`, origin `https://reason.directlinemedical.app`, commit equal to the clean checkout HEAD, protocol `reason.paper-protocol.v1`, execution and momentum both false. Provide candidate_image, previous_api_image and previous_worker_image as full immutable REASON registry digest references. Supply traffic as the previous revision-to-percentage mapping totaling 100. Include evidence for every key in `deploy/review_plan.py` CHECKS with fields commit, origin and ref. Use opaque review record IDs of 6–100 letters, numbers, underscores or hyphens. See the synthetic structure in tests/test_deployment_contract.py. Reviewers must independently authenticate every record. Test data, a green build and public health are insufficient for release.
+
+## Zero-cost private browser rehearsal
+
+Preflight on an isolated checkout with Python 3.12, requirements-dev.txt, Python Playwright and a trusted Chromium binary already installed. Run from the repository root with CHROMIUM_PATH set to the absolute executable path.
+
+```bash
+bash deploy/private-fixture.sh
+```
+
+The runner accepts no deployment arguments. It creates a disposable home, clears inherited credentials, disables service workers and intercepts browser requests inside a fresh context. https://reason-fixture.test exists only inside that process. No DNS record, certificate, port, tunnel or public test login is created. The FastAPI fixture blocks outbound connections and binds, serves synthetic identity and paper data from memory, and tests the separate relying party with a virtual authenticator. The overnight smoke runs separately without network credentials. Browser exit discards credentials and state. The shell removes its temporary directory on exit. No cloud resources, recurring services or production routes are involved. Incremental cloud cost cap is $0.
+
+This exercises browser mechanics only. Do not send the reserved test URL to an iPhone. A physical phone needs an independently isolated HTTPS origin with trusted TLS and owner-only access. No such endpoint is verified here. Seek approval solely to inspect an existing private HTTPS route between Mike's Mac and iPhone for zero-cost suitability. Require dedicated hostname, existing device-only access restrictions, no public sharing and no production cookies, identity or data. Stop if anything requires provisioning, trust changes or charges. Never forward this simulated-login runner to a network. Any future phone fixture needs a separate authenticated entry gate and an expiring sandbox. Shut it down and remove test credentials and local PWA state after the test.
+
+If safe origin isolation is unavailable, defer exact-origin validation to a separately approved controlled release with execution disabled, the existing worker safely reconciled and an immediate rollback available. Mike would enroll once at https://reason.directlinemedical.app in Safari, sign out and verify reentry in Safari and the installed Home Screen app. Keep activation separately gated. This alternative requires explicit owner approval of the revised release sequence before any traffic change.

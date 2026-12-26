@@ -1,11 +1,13 @@
 """Offline browser to FastAPI WebAuthn round trip with a simulated platform authenticator."""
 import os
+from urllib.parse import urlsplit
 from playwright.sync_api import sync_playwright
 from test_passkeys import client, GOOGLE, HEAD, ORIGIN
 
 
 with client() as api, sync_playwright() as pw:
-    browser=pw.chromium.launch(executable_path=os.getenv("CHROMIUM_PATH"))
+    browser=pw.chromium.launch(executable_path=os.getenv("CHROMIUM_PATH"),
+        args=["--disable-background-networking","--host-resolver-rules=MAP * ~NOTFOUND"])
     page=browser.new_page(service_workers="block")
     page.set_default_timeout(4000)
     dev=page.context.new_cdp_session(page)
@@ -15,9 +17,10 @@ with client() as api, sync_playwright() as pw:
         "hasUserVerification":True,"isUserVerified":True,"automaticPresenceSimulation":True}})
     def route(r):
         req=r.request
-        if req.url.endswith("firebase-app.js"):
+        url=urlsplit(req.url)
+        if url.netloc=="www.gstatic.com" and url.path.endswith("/firebase-app.js"):
             return r.fulfill(content_type="text/javascript",body="export function initializeApp(){}")
-        if req.url.endswith("firebase-auth.js"):
+        if url.netloc=="www.gstatic.com" and url.path.endswith("/firebase-auth.js"):
             return r.fulfill(content_type="text/javascript",body="""
               let listener;
               export function getAuth(){return {}}
@@ -32,7 +35,11 @@ with client() as api, sync_playwright() as pw:
         api.cookies.clear()
         response=api.request(req.method,req.url,headers=req.all_headers(),content=req.post_data_buffer)
         r.fulfill(status=response.status_code,headers=dict(response.headers),body=response.content)
-    page.route("**/*",route)
+    page.context.route("**/*",route)
+    assert api.get("/api/status").status_code==401
+    assert api.post("/api/passkey/login",headers={**HEAD,"origin":"https://other.test"},json={}).status_code==403
+    options=api.post("/api/passkey/login",headers=HEAD,json={}).json()
+    assert options["rpId"]==urlsplit(ORIGIN).hostname
     page.on("dialog",lambda d:d.accept())
     page.on("pageerror",lambda e:print(e))
     page.goto(ORIGIN)
