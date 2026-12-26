@@ -96,7 +96,11 @@ async function start(){
     try{await sdk.signInWithPopup(auth,new sdk.GoogleAuthProvider())}
     catch(e){failed(Error(e.code||'Google sign-in failed. Allow popups.'))}
   });
+  // Keep the boot deadline active through the first Firebase notification.
+  let ready;
+  const initialState=new Promise(resolve=>{ready=resolve});
   sdk.onAuthStateChanged(auth,async u=>{
+    ready();
     user=u;
     if(!u){
       state=null;$('#desk').hidden=true;$('#login').hidden=false;
@@ -112,7 +116,8 @@ async function start(){
       text('#identity',me.email+' · Private paper account');
       $('#desk').hidden=false;$('#login').hidden=true;text('#login-error','')
     }catch(e){failed(e);$('#signin').disabled=false}
-  },failed)
+  },e=>{ready();failed(e)});
+  await initialState
 }
 const deviceUser={passkey:true};
 function decode(v){
