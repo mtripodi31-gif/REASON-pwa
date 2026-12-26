@@ -16,15 +16,7 @@ The owner dashboard now polls authenticated status every 30 seconds while visibl
 
 Google owner sign-in, Firestore state, IEX-evidence packet export, automatically activated Trade Cards and a persistent **Alpaca PAPER-only** worker. Paid AI remains manual-only and disconnected. New/increased paper positions use deterministic bracket limit orders with broker-resident stop/take exits; pause, resume, close-all, fills, activity and diagnostics are visible in the PWA.
 
-Read [CLOUD_SETUP.md](CLOUD_SETUP.md) for deployment and current limits. After merging and authenticating GitHub CLI in Cloud Shell:
-
-```bash
-gh repo clone mtripodi31-gif/REASON-pwa
-cd REASON-pwa
-bash deploy/paper-execution.sh
-```
-
-Deployment is manual. CI tests changes but never deploys or trades. Broker keys belong only in Secret Manager through `deploy/connect-paper.sh` hidden prompts. `paper-execution.sh` refuses to start a second controller until the owner confirms the old Mac process is stopped. Do not commit credentials or upload medical data.
+Run `bash deploy/fixture-smoke.sh` with the development dependencies installed for an offline overnight-holding acceptance test. The release scripts are offline checklist validators. See [review gates](docs/PRODUCTION_CHECKLIST.md), [recovery](docs/ROLLBACK.md) and [Chad instructions](docs/DESK.md). Never use production configuration helpers for staging.
 
 ## Local simulation preview 0.1
 

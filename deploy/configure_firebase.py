@@ -66,6 +66,9 @@ def main():
     print('Firebase Web app configured. Browser database access denied. Runtime config written locally.')
 
 if __name__=='__main__':
+    if sys.argv[1:2]!=["--owner-reviewed-production-firebase"] or len(sys.argv)>3:
+        sys.exit("Production Firebase configuration requires explicit review")
+    del sys.argv[1]
     try:main()
     except urllib.error.HTTPError as e:
         # Google admin errors are useful; request headers and provider config aren't printed.

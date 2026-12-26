@@ -1,17 +1,8 @@
-# Rollback plan
+# Authorized rollback
 
-Rollback must not blindly restore an older worker while an order is uncertain.
+Before any live change, securely record the full Cloud Run traffic split, tags and hosting routes, previous API and worker digests, startup configuration, versioned secret references, service identities, control state, lease and Firestore compatibility. Rehearse against fixtures. Never rely on a latest tag, a guessed 100% revision or a public health response.
 
-1. Pause new entries and inspect Alpaca open orders/positions.
-2. Reconcile every unresolved deterministic client order ID.
-3. Stop the current worker and verify its lease expires; do not run two controllers.
-4. Route Cloud Run to the recorded previous revision.
-5. Restore the previous worker **image digest**, not a mutable tag.
-6. Verify API/worker schema compatibility and owner authentication.
-7. Start one worker, confirm heartbeat and fresh snapshot, then keep entries paused.
-8. Resume only after paper account and protective exits reconcile.
-
-Firestore changes on this branch are additive. Never delete audit/order-intent records during rollback.
-
-The deployment scripts print an exact `gcloud run services update-traffic ... --to-revisions=<previous>=100` command after promotion. Record it with the image digest before changing the worker.
-
+1. If login, routing, order visibility or protection regresses, halt rollout. Pause new entries and confirm the pause persisted. Do not liquidate, cancel protection or retry uncertain submissions. Inspect the broker independently and reconcile every client order ID and partial fill. If safe control is unavailable, escalate to the authorized operator.
+2. For an origin test, remove only its isolated owner routing. For an API regression, restore the recorded traffic percentages, tags and hosting routes after confirming protocol and data compatibility. Leave an unaffected worker alone. Preserve audit history, passkey records, leases and order intents. Revoke affected sessions if authentication is compromised.
+3. Only for a separately authorized worker rollback, disable restart on the new controller, verify it stopped and the lease expired, then restore the recorded worker digest and settings. Never start two controllers. If a prior image cannot interpret current intents or protection state, leave execution stopped and reconcile manually.
+4. Verify owner login and anonymous denial, correct revision, paper binding, one heartbeat if previously running, paused state, fresh account snapshot, protections and no duplicate orders. Keep entries paused pending explicit review. Record the outcome.

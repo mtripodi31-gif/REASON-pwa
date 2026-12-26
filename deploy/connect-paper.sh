@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 # Configure the dedicated paper account. Secret values never become shell arguments or files.
 set -euo pipefail
+if [[ $# != 1 || ${1-} != --owner-reviewed-production-connect-paper ]]; then
+  echo 'Production configuration only. Review docs/PRODUCTION_CHECKLIST.md first.' >&2
+  exit 64
+fi
+shift
 REASON_PROJECT='reason-512120'
 REASON_API="reason-api@$REASON_PROJECT.iam.gserviceaccount.com"
 for REASON_SECRET in alpaca-paper-key alpaca-paper-secret; do

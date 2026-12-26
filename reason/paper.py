@@ -1,7 +1,6 @@
 """Deterministic Alpaca PAPER execution worker.
 
-This module never selects trades and never calls a model. It only executes a
-validated, durable Trade Card from Firestore against the configured paper
+Owner cards take precedence over optional deterministic momentum on the paper
 account. Live-money hosts and credentials are intentionally unsupported.
 """
 from __future__ import annotations
@@ -17,14 +16,17 @@ import urllib.parse
 import urllib.request
 import uuid
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from .engine import parse
+from . import momentum
 
 log = logging.getLogger("reason.paper")
 PRIMARY = ("TQQQ", "SQQQ", "UPRO", "SPXU", "UDOW", "SDOW")
 BENCHMARKS = ("SPY", "DIA", "QQQ")
-FINAL_ORDER_STATES = {"filled", "canceled", "expired", "rejected", "replaced", "done_for_day"}
+# ``done_for_day`` is deliberately not final: Alpaca documents that it can
+# become executable again on the next trading day.
+FINAL_ORDER_STATES = {"filled", "canceled", "expired", "rejected", "replaced", "calculated"}
 PROTOCOL_VERSION = "reason.paper-protocol.v1"
 
 
@@ -129,6 +131,24 @@ class AlpacaPaper:
     def recent_orders(self):
         return self._request(self.TRADING, "GET", "/v2/orders?status=all&limit=100&nested=true&direction=desc")
 
+    def account_activities(self, *, page_token=None, after=None, page_size=100):
+        """Return one ascending page of fill activities.
+
+        Alpaca's activity ID is the pagination token.  The worker owns the
+        multi-page loop so it can advance its durable watermark only after a
+        complete, bounded read.
+        """
+        params = {"direction": "asc", "page_size": str(min(max(int(page_size), 1), 100))}
+        if page_token:
+            params["page_token"] = page_token
+        if after:
+            params["after"] = after
+        return self._request(
+            self.TRADING,
+            "GET",
+            "/v2/account/activities/FILL?" + urllib.parse.urlencode(params),
+        )
+
     def snapshots(self, symbols):
         symbols = list(dict.fromkeys(symbols))[:30]
         if not symbols:
@@ -169,6 +189,18 @@ class AlpacaPaper:
         query = urllib.parse.urlencode({"client_order_id": client_id})
         try:
             return self._request(self.TRADING, "GET", "/v2/orders:by_client_order_id?" + query)
+        except PaperError as exc:
+            if "HTTP 404" in str(exc):
+                return None
+            raise
+
+    def order_by_id(self, order_id):
+        try:
+            return self._request(
+                self.TRADING,
+                "GET",
+                "/v2/orders/" + urllib.parse.quote(str(order_id), safe="") + "?nested=true",
+            )
         except PaperError as exc:
             if "HTTP 404" in str(exc):
                 return None
@@ -289,8 +321,140 @@ class ExecutionWorker:
                 self.store.put("system", "control", control)
         return record
 
+    @staticmethod
+    def _walk_orders(orders):
+        """Yield top-level and nested orders with inherited REASON ownership."""
+        def walk(order, parent=None, owned=False):
+            cid = str(order.get("client_order_id") or "")
+            is_owned = owned or cid.startswith("reason-")
+            yield order, parent, is_owned
+            for leg in order.get("legs") or []:
+                yield from walk(leg, order, is_owned)
+        for order in orders or []:
+            yield from walk(order)
+
+    def _activity_pages(self, cursor):
+        """Read a bounded activity batch without advancing durable state."""
+        page_size, max_pages = 100, 20
+        token = cursor.get("last_activity_id")
+        after = None if token else cursor.get("bootstrap_after")
+        pages = []
+        for _ in range(max_pages):
+            page = self.broker.account_activities(
+                page_token=token, after=after, page_size=page_size
+            ) or []
+            pages.extend(page)
+            if len(page) < page_size:
+                return pages
+            next_token = str(page[-1].get("id") or "")
+            if not next_token or next_token == token:
+                raise PaperError("Execution activity pagination did not advance")
+            token, after = next_token, None
+        raise PaperError("Execution activity pagination exceeded configured bound")
+
+    def _record_activity_fills(self, recent_orders):
+        cursor = self.store.get("system", "execution_cursor") or {}
+        if not cursor:
+            cursor = {
+                "bootstrap_after": (datetime.now(timezone.utc) - timedelta(days=7)).isoformat(),
+                "last_activity_id": None,
+            }
+        activities = self._activity_pages(cursor)
+        owned_orders = {}
+        for order, _parent, owned in self._walk_orders(recent_orders):
+            if owned and order.get("id"):
+                owned_orders[str(order["id"])] = order
+        last_id = cursor.get("last_activity_id")
+        for activity in activities:
+            activity_id = str(activity.get("id") or "")
+            if not activity_id:
+                raise PaperError("Execution activity missing pagination ID")
+            last_id = activity_id
+            broker_order_id = str(activity.get("order_id") or "")
+            order = owned_orders.get(broker_order_id)
+            if not order and broker_order_id and hasattr(self.broker, "order_by_id"):
+                order = self.broker.order_by_id(broker_order_id)
+                if order and str(order.get("client_order_id") or "").startswith("reason-"):
+                    owned_orders[broker_order_id] = order
+                else:
+                    order = None
+            if not order:
+                continue
+            cid = str(order.get("client_order_id") or "")
+            fill_id = hashlib.sha256(("activity|" + activity_id).encode()).hexdigest()[:32]
+            leaves = float(activity.get("leaves_qty") or 0)
+            record = {
+                "id": fill_id,
+                "activity_id": activity_id,
+                "at": activity.get("transaction_time") or stamp(),
+                "symbol": activity.get("symbol") or order.get("symbol"),
+                "side": activity.get("side") or order.get("side"),
+                "qty": activity.get("qty"),
+                "cumulative_qty": activity.get("cum_qty"),
+                "remaining_qty": activity.get("leaves_qty"),
+                "price": activity.get("price"),
+                "client_order_id": cid,
+                "broker_order_id": activity.get("order_id"),
+                "partial": leaves > 0,
+                "broker_status": "partially_filled" if leaves > 0 else "filled",
+            }
+            if self.store.create("fills", fill_id, record):
+                label = "partially filled" if record["partial"] else "filled"
+                self.event(
+                    "partial_fill" if record["partial"] else "fill",
+                    f"{str(record['side']).upper()} {record['qty']} {record['symbol']} {label}",
+                    broker_order_id=record["broker_order_id"],
+                    activity_id=activity_id,
+                )
+            intent = self.store.get("order_intents", cid) if cid else None
+            if intent:
+                cumulative = float(activity.get("cum_qty") or 0)
+                intent.update(
+                    filled_qty=max(float(intent.get("filled_qty") or 0), cumulative),
+                    remaining_qty=leaves,
+                    last_activity_id=activity_id,
+                    updated_at=stamp(),
+                )
+                self.store.put("order_intents", cid, intent)
+        # Advance only after every page and write completed. Reprocessing after a
+        # crash is harmless because fill documents use the immutable activity ID.
+        if last_id:
+            self.store.put("system", "execution_cursor", {
+                "last_activity_id": last_id,
+                "bootstrap_after": cursor.get("bootstrap_after"),
+                "updated_at": stamp(),
+            })
+
+    def _reconcile_order_intents(self, recent_orders):
+        for order, _parent, owned in self._walk_orders(recent_orders):
+            cid = str(order.get("client_order_id") or "")
+            if not owned or not cid:
+                continue
+            intent = self.store.get("order_intents", cid)
+            if not intent:
+                continue
+            qty = float(order.get("qty") or intent.get("qty") or 0)
+            filled = float(order.get("filled_qty") or 0)
+            status = str(order.get("status") or "")
+            intent.update(
+                broker_order_id=order.get("id") or intent.get("broker_order_id"),
+                broker_status=status,
+                filled_qty=max(float(intent.get("filled_qty") or 0), filled),
+                remaining_qty=max(0.0, qty - filled),
+                terminal_partial=status in FINAL_ORDER_STATES and 0 < filled < qty,
+                updated_at=stamp(),
+            )
+            self.store.put("order_intents", cid, intent)
+            if status in FINAL_ORDER_STATES and hasattr(self.store, "release_cash_reservation"):
+                self.store.release_cash_reservation(cid)
+
     def _reconcile_fills(self):
-        if not hasattr(self.broker,"recent_orders"):return
+        if not hasattr(self.broker,"recent_orders"):return []
+        recent = self.broker.recent_orders() or []
+        self._reconcile_order_intents(recent)
+        if hasattr(self.broker, "account_activities"):
+            self._record_activity_fills(recent)
+            return recent
         def walk(order,owned=False):
             cid=str(order.get("client_order_id") or "");owned=owned or cid.startswith("reason-")
             if owned and order.get("status") in ("partially_filled","filled") and float(order.get("filled_qty") or 0)>0:
@@ -303,10 +467,156 @@ class ExecutionWorker:
                     label="partially filled" if record["partial"] else "filled"
                     self.event("partial_fill" if record["partial"] else "fill",f"{str(record['side']).upper()} {record['qty']} {record['symbol']} {label}",broker_order_id=record['broker_order_id'])
             for leg in order.get("legs") or []:walk(leg,owned)
-        for order in self.broker.recent_orders() or []:
+        for order in recent:
             walk(order)
             if order.get("status") in FINAL_ORDER_STATES and hasattr(self.store,"release_cash_reservation"):
                 self.store.release_cash_reservation(str(order.get("client_order_id") or ""))
+        return recent
+
+    @staticmethod
+    def _exit_prices(order):
+        take = stop = None
+        for leg in order.get("legs") or []:
+            role = leg.get("group_role")
+            order_type = leg.get("type") or leg.get("order_type")
+            if role == "take_profit" or (order_type == "limit" and leg.get("limit_price") is not None):
+                take = leg.get("limit_price")
+            if role == "stop_loss" or order_type in ("stop", "stop_limit"):
+                stop = leg.get("stop_price")
+        return take, stop
+
+    def _pause_for_protection(self, reason):
+        if hasattr(self.store, "pause_entries"):
+            self.store.pause_entries(reason)
+        else:
+            control = self.store.get("system", "control") or {}
+            control.update(entries_paused=True, pause_reason=reason, at=stamp())
+            self.store.put("system", "control", control)
+
+    def _reconcile_partial_entry_protection(self, positions, open_orders, recent_orders=None):
+        """Cancel partial brackets and migrate the filled shares to an OCO.
+
+        Alpaca holds bracket exits until the entry is completely filled. A
+        partial entry therefore cannot be treated as protected. The migration
+        is durable and requires cancel acknowledgement before the OCO write.
+        """
+        state = self.store.get("system", "protection_migrations") or {"items": {}}
+        items = dict(state.get("items") or {})
+        open_by_cid = {str(o.get("client_order_id") or ""): o for o in open_orders or []}
+        position_qty = {p.get("symbol"): max(0.0, float(p.get("qty") or 0)) for p in positions or []}
+
+        candidates = {}
+        for order in list(open_orders or []) + list(recent_orders or []):
+            cid = str(order.get("client_order_id") or "")
+            if not cid.startswith("reason-") or self._order_role(order) != "entry":
+                continue
+            candidates.setdefault(cid, order)
+        for cid, order in candidates.items():
+            filled, total = float(order.get("filled_qty") or 0), float(order.get("qty") or 0)
+            status = str(order.get("status") or "")
+            if status != "partially_filled" and status not in FINAL_ORDER_STATES:
+                continue
+            if cid in items and items[cid].get("state")=="cancel_requested" and filled>=total>0:
+                self._pause_for_protection("Entry filled during cancel. Verify original bracket.")
+                return {"status":"protection-blocked","symbol":order.get("symbol")}
+            if not (0 < filled < total):
+                continue
+            migration = items.get(cid)
+            if not migration:
+                take, stop = self._exit_prices(order)
+                if take is None or stop is None:
+                    message = f"Partial {order.get('symbol')} entry has no verifiable bracket exit prices"
+                    self._pause_for_protection(message)
+                    self._record_error(message, broker_order_id=order.get("id"))
+                    return {"status": "protection-blocked", "symbol": order.get("symbol")}
+                migration = {
+                    "entry_client_order_id": cid,
+                    "entry_order_id": order.get("id"),
+                    "card_id": (self.store.get("order_intents", cid) or {}).get("card_id", "recovery"),
+                    "symbol": order.get("symbol"),
+                    "qty": filled,
+                    "take": str(take),
+                    "stop": str(stop),
+                    "state": "cancel_acknowledged" if status in FINAL_ORDER_STATES else "cancel_requested",
+                    "created_at": stamp(),
+                }
+                items[cid] = migration
+                self.store.put("system", "protection_migrations", {"items": items, "updated_at": stamp()})
+                self._pause_for_protection(f"Protecting partial {order.get('symbol')} fill")
+            if migration["state"]=="cancel_requested" and filled > migration["qty"]:
+                migration["qty"]=filled
+                self.store.put("system","protection_migrations",{"items":items,"updated_at":stamp()})
+            if status in FINAL_ORDER_STATES:
+                continue
+            if migration.get("state") == "cancel_requested":
+                # Safe after a crash between durable migration creation and the
+                # broker acknowledgement: cancel is idempotently retried while
+                # the partial parent remains open.
+                self._fence()
+                self.broker.cancel(order["id"])
+                self.event("partial_entry_cancel", f"Canceled remaining {order.get('symbol')} entry before OCO migration", order_id=order["id"])
+                return {"status": "protection-canceling", "symbol": order.get("symbol")}
+
+        for cid, migration in items.items():
+            if migration.get("state") == "closed":
+                continue
+            if migration.get("state") == "complete":
+                symbol = migration["symbol"]
+                if position_qty.get(symbol, 0.0) <= 0:
+                    migration.update(state="closed",closed_at=stamp())
+                    self.store.put("system","protection_migrations",{"items":items,"updated_at":stamp()})
+                    continue
+                protective_cid = migration.get("protective_client_order_id")
+                if protective_cid and protective_cid in open_by_cid:
+                    continue
+                message = f"Protective OCO for partial {symbol} position is no longer visible"
+                migration.update(state="protection_lost", updated_at=stamp(), error=message)
+                self.store.put("system", "protection_migrations", {"items": items, "updated_at": stamp()})
+                self._pause_for_protection(message)
+                self._record_error(message, client_order_id=protective_cid)
+                return {"status": "protection-blocked", "symbol": symbol}
+            if migration.get("state") == "protection_lost":
+                return {"status": "protection-blocked", "symbol": migration["symbol"]}
+            symbol = migration["symbol"]
+            if cid in open_by_cid:
+                return {"status": "protection-canceling", "symbol": symbol}
+            qty = min(float(migration.get("qty") or 0), position_qty.get(symbol, 0.0))
+            if qty <= 0:
+                migration.update(state="complete", completed_at=stamp(), reason="position already flat")
+                self.store.put("system", "protection_migrations", {"items": items, "updated_at": stamp()})
+                continue
+            recovery_cid = migration.get("protective_client_order_id") or client_order_id(
+                "protect-" + cid, symbol, "sell", "protective"
+            )
+            visible = open_by_cid.get(recovery_cid)
+            if visible:
+                migration.update(state="complete", completed_at=stamp(), protective_order_id=visible.get("id"))
+                self.store.put("system", "protection_migrations", {"items": items, "updated_at": stamp()})
+                self.event("protection_restored", f"Verified OCO protection for {qty:g} {symbol}", order_id=visible.get("id"))
+                continue
+            payload = {
+                "symbol": symbol,
+                "qty": str(int(qty) if qty.is_integer() else qty),
+                "side": "sell",
+                "type": "limit",
+                "limit_price": _price(float(migration["take"])),
+                "time_in_force": "gtc",
+                "extended_hours": False,
+                "client_order_id": recovery_cid,
+                "position_intent": "sell_to_close",
+                "order_class": "oco",
+                "take_profit": {"limit_price": _price(float(migration["take"]))},
+                "stop_loss": {"stop_price": _price(float(migration["stop"]))},
+            }
+            migration.update(state="submitting", protective_client_order_id=recovery_cid, updated_at=stamp())
+            self.store.put("system", "protection_migrations", {"items": items, "updated_at": stamp()})
+            order = self._submit(payload, migration.get("card_id", "recovery"), "protective")
+            if order:
+                migration.update(state="submitted", protective_order_id=order.get("id"), updated_at=stamp())
+                self.store.put("system", "protection_migrations", {"items": items, "updated_at": stamp()})
+                return {"status": "protection-submitted", "symbol": symbol}
+            return {"status": "protection-blocked", "symbol": symbol}
+        return None
 
     def _order_role(self,order):
         cid=str(order.get("client_order_id") or "")
@@ -326,6 +636,10 @@ class ExecutionWorker:
                 continue
             if entries_only and self._order_role(order)!="entry":
                 continue
+            if entries_only and float(order.get("filled_qty") or 0):
+                if hasattr(self.store,"pause_entries"):
+                    self.store.pause_entries("Partial fill requires reconciliation")
+                raise PaperError("Partial fill requires protective exit reconciliation")
             self._fence()
             self.broker.cancel(order["id"])
             self.event("cancel", f"Canceled REASON order for {order.get('symbol')}", order_id=order["id"])
@@ -364,9 +678,17 @@ class ExecutionWorker:
         # The reservation transaction and intent write can take time. Fence again
         # at the last possible point before the external side effect.
         self._fence()
+        if role == "entry":
+            control = self.store.get("system","control") or {}
+            if control.get("entries_paused", True) or control.get("close_all") or control.get("generation",0) != self._generation:
+                intent.update(status="superseded")
+                self.store.put("order_intents", intent_id, intent)
+                if hasattr(self.store, "release_cash_reservation"):
+                    self.store.release_cash_reservation(intent_id)
+                return None
         try:
             order = self.broker.submit(payload)
-        except SubmissionUnknown as exc:
+        except (SubmissionUnknown, TimeoutError, ConnectionError) as exc:
             intent.update(status="unknown", error=str(exc), updated_at=stamp())
             self.store.put("order_intents", intent_id, intent)
             self._record_error(str(exc), uncertain=True, client_order_id=intent_id, card_id=card_id)
@@ -405,6 +727,54 @@ class ExecutionWorker:
             self._submit(payload, "close-all", "close")
         self.event("control", "Close-all reconciliation submitted")
 
+    def _save_card(self, active):
+        if hasattr(self.store, "update_current"):
+            self.store.update_current(active)
+        else:
+            self.store.put("system","active_card",active)
+
+    def _fallback(self, account, positions, orders, control, now):
+        if control.get("entries_paused", True) or not self.broker.settings.execution_enabled:
+            return {"status": "paused"}
+        if positions or orders:
+            return {"status": "hold"}
+        if now.timestamp() >= getattr(self, "_next_signal", 0):
+            self._signal = None
+            self._next_signal = now.timestamp() + 300
+            self._signal = momentum.signal(self.broker, now)
+        if not self._signal:
+            return {"status": "missing-data"}
+        day, symbol, returns = self._signal
+        if day != now.astimezone(momentum.ZoneInfo("America/New_York")).date().isoformat():
+            return {"status": "stale"}
+        if not symbol:
+            return {"status": "cash"}
+        cid = client_order_id("math-"+day, symbol, "buy", "entry")
+        if self.store.get("order_intents", cid):
+            return {"status": "already-attempted"}
+        asset = self.broker.asset(symbol)
+        if asset.get("class") != "us_equity" or asset.get("status") != "active" or not asset.get("tradable"):
+            return {"status": "ineligible"}
+        item, = market_evidence(self.broker, [symbol])
+        quote = item["latest_quote"]
+        ask = latest_price({"latest_quote":quote}, 30)
+        bid = float(quote["bp"])
+        if not math.isfinite(ask+bid) or ask/bid > 1.003:
+            return {"status": "illiquid"}
+        limit = float(_price(ask * 1.002))
+        cash = float(account["cash"])
+        qty = math.floor(min(cash, momentum.WEIGHT * float(account["equity"])) / limit)
+        if qty < 1:
+            return {"status": "cash"}
+        payload = dict(symbol=symbol, qty=str(qty), side="buy", type="limit",
+                       limit_price=_price(limit), time_in_force="gtc", extended_hours=False,
+                       client_order_id=cid, position_intent="buy_to_open", order_class="bracket",
+                       stop_loss={"stop_price":_price(ask * momentum.STOP)},
+                       take_profit={"limit_price":_price(ask * momentum.TAKE)})
+        self.event("math", "20-session momentum", symbol=symbol, returns=returns)
+        result = self._submit(payload, "math-"+day, "entry", qty*limit, cash)
+        return {"status": "math-submitted" if result else "blocked"}
+
     def tick(self):
         if hasattr(self.store, "claim_lease"):
             lease=self.store.claim_lease(self.owner,45)
@@ -419,7 +789,7 @@ class ExecutionWorker:
         try:
             account, positions, orders = self.broker.snapshot()
             market_open=bool(self.broker.clock().get("is_open")) if hasattr(self.broker,"clock") else True
-            heartbeat.update(market_open=market_open,at=stamp())
+            heartbeat.update(momentum_enabled=os.environ.get("REASON_MOMENTUM")=="1",market_open=market_open,at=stamp())
             self.store.put("system","worker",heartbeat)
             if hasattr(self.store,"release_cash_reservation"):
                 for order in orders:
@@ -428,7 +798,7 @@ class ExecutionWorker:
             self.store.put("system", "paper_snapshot", {
                 "at": stamp(), "account": account, "positions": positions, "orders": orders,
                 "revision": "", "changing_during_read": False, "pre_submission": True})
-            self._reconcile_fills()
+            recent_orders = self._reconcile_fills()
             if account.get("id") != self.broker.settings.account_id:
                 raise PaperError("Bound paper account changed")
             if control.get("close_all"):
@@ -441,8 +811,27 @@ class ExecutionWorker:
                 control.update(close_all=True, entries_paused=True, liquidation_state="verifying-flat", at=stamp())
                 self.store.put("system", "control", control)
                 return {"status": "close-all-pending"}
+            protection = self._reconcile_partial_entry_protection(positions, orders, recent_orders)
+            if protection:
+                return protection
             active = self.store.get("system", "active_card")
-            if not active:
+            self._generation = control.get("generation", 0)
+            enabled = os.environ.get("REASON_MOMENTUM") == "1"
+            if not active or active.get("status") == "expired":
+                for order in orders:
+                    cid = order.get("client_order_id") or ""
+                    if not cid.startswith("reason-") or self._order_role(order) != "entry":
+                        continue
+                    intent = self.store.get("order_intents", cid) or {}
+                    if str(intent.get("card_id","")).startswith("math-") and (
+                        not enabled or control.get("entries_paused", True) or not market_open or
+                        intent["card_id"] != "math-"+datetime.now(momentum.ZoneInfo("America/New_York")).date().isoformat()):
+                        if float(order.get("filled_qty") or 0):
+                            raise PaperError("Partial entry requires protective exit reconciliation")
+                        self._fence()
+                        self.broker.cancel(order["id"])
+                if enabled and market_open:
+                    return self._fallback(account, positions, orders, control, datetime.now(timezone.utc))
                 return {"status": "idle"}
             card = active["card"]
             current = datetime.now(timezone.utc)
@@ -450,9 +839,11 @@ class ExecutionWorker:
             if expired:
                 self._cancel_reason_orders(orders, entries_only=True)
                 active.update(status="expired", updated_at=stamp())
-                self.store.put("system", "active_card", active)
+                self._save_card(active)
                 self.event("expiry", f"Trade Card {card['card_id']} expired; exits remain at Alpaca", card_id=card["card_id"])
                 return {"status": "expired"}
+            if control.get("entries_paused",True):
+                self._cancel_reason_orders(orders, entries_only=True)
             desired_entry_ids={client_order_id(card["card_id"],d["symbol"],"buy","entry") for d in card["decisions"]}
             obsolete_all=[o for o in orders if self._order_role(o)=="entry"
                       and str(o.get("client_order_id") or "").startswith("reason-")
@@ -468,7 +859,7 @@ class ExecutionWorker:
                     self.store.put("system","control",blocked_control)
                 active.update(status="replacement_blocked",updated_at=stamp(),
                     results=[{"symbol":o.get("symbol"),"status":"partial-fill-reconciliation-required","order_id":o.get("id")} for o in partial_obsolete])
-                self.store.put("system","active_card",active);self._record_error(message)
+                self._save_card(active);self._record_error(message)
                 return {"status":"replacement-blocked","results":active["results"]}
             obsolete=[o for o in obsolete_all if float(o.get("filled_qty") or 0)==0]
             if obsolete:
@@ -477,7 +868,7 @@ class ExecutionWorker:
                     self.event("replacement_cancel",f"Canceled obsolete entry for {order.get('symbol')}",order_id=order["id"],card_id=card["card_id"])
                 active.update(status="replacement_canceling",updated_at=stamp(),
                     results=[{"symbol":o.get("symbol"),"status":"waiting-for-cancel","order_id":o.get("id")} for o in obsolete])
-                self.store.put("system","active_card",active)
+                self._save_card(active)
                 return {"status":"replacement-canceling","results":active["results"]}
             position_map = {p["symbol"]: int(float(p["qty"])) for p in positions}
             evidence = market_evidence(self.broker, [d["symbol"] for d in card["decisions"]])
@@ -504,6 +895,11 @@ class ExecutionWorker:
                     continue
                 try:
                     ref = latest_price(item, 120)
+                    quote = item["latest_quote"]
+                    ask = latest_price({"latest_quote":quote}, 60)
+                    bid = float(quote.get("bp") or 0)
+                    if not 0 < bid <= ask <= bid * 1.005:
+                        raise PaperError("Missing or wide quote")
                 except PaperError as exc:
                     results.append({"symbol": symbol, "status": "blocked", "reason": str(exc)})
                     continue
@@ -552,7 +948,10 @@ class ExecutionWorker:
                         results.append({"symbol": symbol, "status": "blocked", "reason": "insufficient unreserved broker cash"})
                         continue
                     exits = decision.get("exits")
-                    payload.update(order_class="bracket", take_profit={"limit_price": _price(float(exits["take"]))},
+                    if not exits or not float(exits["stop"]) < bid <= ask < float(exits["take"]):
+                        results.append({"symbol":symbol,"status":"blocked","reason":"outside bracket"})
+                        continue
+                    payload.update(time_in_force="gtc", order_class="bracket", take_profit={"limit_price": _price(float(exits["take"]))},
                                    stop_loss={"stop_price": _price(float(exits["stop"]))})
                 order = self._submit(payload,card["card_id"],role,
                     reserve_amount=required if not risk_reducing and side=="buy" else 0.0,
@@ -561,7 +960,7 @@ class ExecutionWorker:
                     available_cash -= abs(delta) * limit
                 results.append({"symbol": symbol, "status": "submitted" if order else "failed", "client_order_id": cid})
             active.update(status="active", last_evaluated_at=stamp(), results=results)
-            self.store.put("system", "active_card", active)
+            self._save_card(active)
             self.store.put("system", "paper_snapshot", {
                 "at": stamp(), "account": account, "positions": positions, "orders": orders,
                 "revision": active.get("revision", ""), "changing_during_read": False})
