@@ -18,7 +18,7 @@ def route(r):
           export function getAuth(){return {}}
           export function setPersistence(){}
           export class GoogleAuthProvider{}
-          export function onAuthStateChanged(auth,fn){listener=fn;fn(null)}
+          export function onAuthStateChanged(auth,fn){listener=fn;if(!window.stallAuth)fn(null)}
           export function signInWithPopup(){listener({getIdToken:async()=>'fixture'})}
         """)
     if path=="api/config":
@@ -70,5 +70,11 @@ with sync_playwright() as pw:
     page.reload()
     page.get_by_text("Connection failed").wait_for()
     page.locator("#retry").wait_for()
+    page.unroute("**/firebase-auth.js")
+    page.add_init_script("window.stallAuth=true")
+    page.reload()
+    page.get_by_text("Connection timed out",exact=False).wait_for(timeout=22000)
+    page.locator("#retry").wait_for()
+    assert page.locator("#desk").is_hidden()
     browser.close()
     print("Mobile shell, mocked sign-in, test paste and SDK failure recovery passed")
